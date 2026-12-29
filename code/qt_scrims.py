@@ -1093,7 +1093,12 @@ class ScrimRow(_T2):
 
     def apply_theme(self):
         colors = self.colors()
-        top3 = int(self._row.get("rank") or 0) <= 3
+        raw_rank = self._row.get("rank")
+        try:
+            rank_num = None if raw_rank is None or isinstance(raw_rank, bool) else int(raw_rank)
+        except (TypeError, ValueError):
+            rank_num = None
+        top3 = rank_num is not None and 1 <= rank_num <= 3
         self.rank.setStyleSheet(f"color: {colors['text']}; font-size: 11px; font-weight: {'700' if top3 else '400'};")
         self.name.setStyleSheet(f"color: {colors['text']}; font-size: 12px;")
         self.points.setStyleSheet(f"color: {colors['text']}; font-size: 11px; font-weight: {'700' if top3 else '400'};")

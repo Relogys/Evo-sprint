@@ -288,9 +288,9 @@ def backup_line(backup, backup_text=None):
     if not backup:
         return BACKUP_NONE
     text = backup_text if backup_text is not None else when(backup.get("at"))
-    line = f"{text} · {BACKUP_GAMES.format(n=backup.get('matches') or 0)}" if text else \
-        BACKUP_GAMES.format(n=backup.get("matches") or 0)
-    return line
+    matches = backup.get("matches")
+    games = BACKUP_GAMES.format(n="?" if matches is None else matches)
+    return f"{text} · {games}" if text else games
 
 
 def sync_status(enabled, at):

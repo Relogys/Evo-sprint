@@ -15,9 +15,9 @@ import sys
 import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "code"))
 sys.path.insert(0, str(REPO / "tools"))     # `copy_checks` 那组要 `qt_copy` 那把尺子
 sys.path.insert(0, str(REPO / "tests"))
+sys.path.insert(0, str(REPO / "code"))
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="qtrecwatch"))
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["EVO_DATA_DIR"] = str(_TMP)
@@ -756,9 +756,124 @@ def gap_tooltip_checks():
     return out
 
 
+def audio_output_checks():
+    """验证 build_player 与 SettingsPage._play_file 保留 QAudioOutput 且音量静音同步到底层。"""
+    import gc  # noqa: PLC0415
+    code_dir = str(REPO / "code")
+    if sys.path[:1] != [code_dir]:
+        sys.path.insert(0, code_dir)
+    import qt_settings as S  # noqa: PLC0415
+    import qt_watch_player as WP  # noqa: PLC0415
+
+    out = {}
+    host = WP.build_player()
+    gc.collect()
+    player = host.player()
+    out["build_player 建出 QMediaPlayer"] = player is not None
+    audio = player.audioOutput() if player is not None else None
+    out["build_player gc 后 audioOutput 非空"] = audio is not None
+    out["build_player 保存 _audio 引用"] = audio is not None and getattr(host, "_audio", None) is audio
+    if audio is not None:
+        out["初始静音与音量同步到 QAudioOutput"] = (
+            audio.isMuted() is False and abs(audio.volume() - host.volume()) < 1e-3
+        )
+        host.toggle_mute()
+        out["toggle_mute 同步静音开启"] = audio.isMuted() is True
+        host.toggle_mute()
+        out["toggle_mute 再次切换解除静音"] = audio.isMuted() is False
+        host.set_volume(35)
+        out["set_volume 同步音量值"] = abs(audio.volume() - 0.35) < 1e-3 and audio.isMuted() is False
+        host.set_muted(True)
+        out["set_muted True 同步静音"] = audio.isMuted() is True
+        host.set_muted(False)
+        out["set_muted False 同步解除静音"] = audio.isMuted() is False
+    else:
+        out["初始静音与音量同步到 QAudioOutput"] = False
+        out["toggle_mute 同步静音开启"] = False
+        out["toggle_mute 再次切换解除静音"] = False
+        out["set_volume 同步音量值"] = False
+        out["set_muted True 同步静音"] = False
+        out["set_muted False 同步解除静音"] = False
+    host.deleteLater()
+
+    sp = S.SettingsPage(data={}, defer=True)
+    mic_mp4 = _TMP / "mic-audio-check.mp4"
+    mic_mp4.write_bytes(b"")
+    mic_player = sp._play_file(mic_mp4)
+    gc.collect()
+    mic_audio = mic_player.audioOutput() if mic_player is not None else None
+    out["SettingsPage._play_file gc 后 audioOutput 非空"] = mic_audio is not None
+    out["SettingsPage 保存 _mic_audio 引用"] = mic_audio is not None and getattr(sp, "_mic_audio", None) is mic_audio
+    sp.deleteLater()
+    app.processEvents()
+    return out
+
+
+def player_seek_and_wf_checks():
+    """验证 RecWatchPage._seek 与 position 代理转发到底层播放器 且销毁后 _wf_fetch 不抛 RuntimeError。"""
+    import shiboken6  # noqa: PLC0415
+
+    out = {}
+    conn = seed(_TEMP / "qt-rec-watch.db")
+    real_read = W.recording_waveform.read_cache
+    real_get = W.recording_waveform.get_waveform
+    W.recording_waveform.read_cache = lambda video, data_dir=None: None
+    W.recording_waveform.get_waveform = lambda *a, **k: {"ok": True, "step": 0.05, "duration": 30.0, "peaks": ""}
+    page = None
+    try:
+        page = W.RecWatchPage(None, {"item": {"title": "亡灵"}, "edit": None}, conn)
+        app.processEvents()
+
+        class _FakeMediaPlayer:
+            def __init__(self):
+                self.pos_ms = 0
+                self.calls = []
+
+            def setPosition(self, ms):
+                self.calls.append(ms)
+                self.pos_ms = ms
+
+            def position(self):
+                return self.pos_ms
+
+        fake = _FakeMediaPlayer()
+        real_player = page.player._player
+        try:
+            page.player._player = fake
+            page._seek(12.5)
+            out["_seek 12.5 转发 12500ms"] = fake.calls[-1:] == [12500]
+            out["position 返回秒数 12.5"] = abs(page.position() - 12.5) < 1e-6
+            page._seek(-3.5)
+            out["_seek 负数钳制为 0ms"] = fake.calls[-1:] == [0]
+            page.player._player = None
+            out["无底层播放器时 position 回落 0.0"] = page.position() == 0.0
+        finally:
+            page.player._player = real_player
+
+        app.removeEventFilter(page._io_keys)
+        req = page._wf_req
+        shiboken6.delete(page)
+        no_err = True
+        try:
+            page._wf_fetch("dummy.mp4", 30.0, req)
+        except RuntimeError:
+            no_err = False
+        out["页面销毁后 _wf_fetch 不抛 RuntimeError"] = no_err
+        page = None
+    finally:
+        W.recording_waveform.read_cache = real_read
+        W.recording_waveform.get_waveform = real_get
+        if page is not None and shiboken6.isValid(page):
+            app.removeEventFilter(page._io_keys)
+            page.deleteLater()
+            app.processEvents()
+    return out
+
+
 groups = (("gap_tooltip_checks", gap_tooltip_checks), ("text_checks", text_checks), ("page_checks", page_checks), ("copy_checks", copy_checks),
           ("tag_checks", tag_checks), ("merge_checks", merge_checks), ("waveform_checks", waveform_checks),
-          ("io_checks", io_checks), ("seek_checks", seek_checks))
+          ("io_checks", io_checks), ("seek_checks", seek_checks),
+          ("audio_output_checks", audio_output_checks), ("player_seek_and_wf_checks", player_seek_and_wf_checks))
 def main():
     good = total = 0
     for name, func in groups:

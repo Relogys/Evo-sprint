@@ -287,6 +287,28 @@ def board_checks():
                   "cells": [{"p": 2}, {"p": 3}]}, COLS)
     out["ScrimRow set_row"] = (row2.rank.text(), row2.name.text(), row2.points.text()) == ("9", "FAV", "—")
     out["ScrimRow apply_theme"] = row2.apply_theme() is row2
+    row_rank = S.ScrimRow(row={"rank": None, "name": "TBD", "initial": "T", "points": None, "kills": None,
+                               "cells": [{"p": None}, {"p": None}]}, cols=COLS)
+    row_rank.apply_theme()
+    out["ScrimRow rank=None 不高亮前三"] = (
+        "font-weight: 400;" in row_rank.rank.styleSheet()
+        and "font-weight: 400;" in row_rank.points.styleSheet())
+    non_top3_ok = True
+    for bad_rank in ("", "--", 0, -1, 4):
+        row_rank.set_row({"rank": bad_rank, "name": "TBD", "initial": "T", "points": 10, "kills": 2,
+                          "cells": [{"p": None}, {"p": None}]}, COLS)
+        row_rank.apply_theme()
+        if "font-weight: 400;" not in row_rank.rank.styleSheet() or "font-weight: 400;" not in row_rank.points.styleSheet():
+            non_top3_ok = False
+    out["ScrimRow 非前三或无效排名保持常规字重 400"] = non_top3_ok
+    top3_ok = True
+    for good_rank in (1, "2", 3):
+        row_rank.set_row({"rank": good_rank, "name": "Top", "initial": "T", "points": 80, "kills": 20,
+                          "cells": [{"p": 1}, {"p": 2}]}, COLS)
+        row_rank.apply_theme()
+        if "font-weight: 700;" not in row_rank.rank.styleSheet() or "font-weight: 700;" not in row_rank.points.styleSheet():
+            top3_ok = False
+    out["ScrimRow 1..3 名与字符串数字高亮字重 700"] = top3_ok
     board = S.ScrimBoard(board=EV[0], cols=COLS, rows=ROWS, updated="12-01 23:50")
     board.resize(900, 320)
     board.show()

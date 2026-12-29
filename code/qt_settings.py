@@ -4757,7 +4757,12 @@ class SettingsPage(_Themed, QWidget):
         player = getattr(self, "_mic_player", None)
         if player is None:
             player = QMediaPlayer(self)
-            player.setAudioOutput(QAudioOutput())
+            try:
+                audio = QAudioOutput(player)
+                player.setAudioOutput(audio)
+                self._mic_audio = audio
+            except Exception:  # noqa: BLE001
+                self._mic_audio = None
             self._mic_player = player
         player.setSource(QUrl.fromLocalFile(str(path)))
         player.play()

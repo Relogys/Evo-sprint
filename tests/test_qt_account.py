@@ -219,6 +219,10 @@ def logic_checks():
     out["size_text：KB 至少 1"] = A.size_text(0) == "1 KB" and A.size_text(2048) == "2 KB"
     out["backup_line：备份过"] = A.backup_line({"at": today.strftime("%Y-%m-%d 18:07:00"), "matches": 20}) \
         == "今天 18:07 · 20 局"
+    missing_line = A.backup_line({"at": "2026-12-20T18:00:00", "matches": None})
+    out["backup_line：对局数缺失显示问号而非写零"] = "? 局" in missing_line and "0 局" not in missing_line
+    zero_line = A.backup_line({"at": "2026-12-20T18:00:00", "matches": 0})
+    out["backup_line：真实零局仍显示 0 局"] = "0 局" in zero_line and "? 局" not in zero_line
     out["backup_line：没备份过"] = A.backup_line(None) == A.BACKUP_NONE == "还没备份过：Evo 开着、没在打游戏的时候会自动备份"
     out["sync_status：没开是空"] = A.sync_status(False, None) == ""
     out["sync_status：传过"] = A.sync_status(True, today.strftime("%Y-%m-%d 10:00:00")) == "上次发送战绩 今天 10:00"
