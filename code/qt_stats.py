@@ -925,15 +925,30 @@ class StatsPage(_Themed, QWidget):
         self.refresh.setEnabled(not bool(on))
         if on:
             self._spin_frame = 0
-            self.refresh.setIcon(QIcon(self._spin[0]))
-            self._spin_timer.start(qt_theme.SPIN_MS)
+            if self._spin:
+                self.refresh.setIcon(QIcon(self._spin[0]))
+                self._spin_timer.start(qt_theme.SPIN_MS)
+            else:
+                self._spin_timer.stop()
+                self._idle_icon()
         else:
             self._spin_timer.stop()
             self._idle_icon()
 
     def _spin_tick(self):
-        self._spin_frame = (self._spin_frame + 1) % max(1, len(self._spin))
+        if not self._spin:
+            self._spin_timer.stop()
+            return
+        self._spin_frame = (self._spin_frame + 1) % len(self._spin)
         self.refresh.setIcon(QIcon(self._spin[self._spin_frame]))
+
+    def hideEvent(self, event):
+        self._spin_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._spin_timer.stop()
+        super().closeEvent(event)
 
     def _refresh_clicked(self):
         self.reload()

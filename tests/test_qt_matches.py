@@ -1193,6 +1193,84 @@ def evidence_tip_checks(page, checks):
     checks["点了有 mousePressEvent"] = "mousePressEvent" in detail.evidence.__dict__
 
 
+def signal_note_timer_checks(conn, checks):
+    """录像跳转信号、FavNote 状态与宿主定时器、FilterBar 转圈停表与空帧保护。"""
+    import webbrowser  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+
+    app = QApplication.instance()
+    page = qt_matches.MatchesPage(conn)
+    page.resize(1100, 700)
+    page.show()
+    app.processEvents()
+
+    # 1. MatchesPage.watch_video 连接后走壳内信号且不打开浏览器
+    received = []
+    page.watch_video.connect(received.append)
+    with mock.patch.object(webbrowser, "open") as fake_open:
+        page._watch_video("123")
+        checks["watch_video 已连接时发射壳内信号且不弹浏览器"] = (
+            received == ["123"] and fake_open.call_count == 0)
+        page._watch_video(None)
+        checks["watch_video 空 id 仍发空串给壳内且不弹浏览器"] = (
+            received == ["123", ""] and fake_open.call_count == 0)
+
+    # 2. FavNote 连续提示不串台，且使用宿主定时器并在隐藏/关闭时停表
+    note = page.note
+    note.show_note("已收藏", video_id="456", match_id=99, enabled=False)
+    checks["FavNote 带 match_id 时显示收藏按钮并隐藏查看录像"] = (
+        note.fav_match_id == 99 and note.fav_enabled is False
+        and not note.fav_btn.isHidden() and note.watch_btn.isHidden())
+    note.show_note("普通提示", video_id="789")
+    checks["FavNote 无 match_id 时清空 fav_match_id 并恢复查看录像按钮"] = (
+        note.fav_match_id is None and note.fav_enabled is True
+        and note.fav_btn.isHidden() and not note.watch_btn.isHidden())
+    timer = getattr(note, "_hide_timer", None)
+    checks["FavNote 使用宿主单次定时器并已启动"] = (
+        timer is not None and timer.parent() is note and timer.isSingleShot() and timer.isActive())
+    note.hide()
+    app.processEvents()
+    checks["FavNote hide 后停止 _hide_timer"] = timer is not None and not timer.isActive()
+    note.show_note("再次提示", video_id="789")
+    note.close()
+    app.processEvents()
+    checks["FavNote close 后停止 _hide_timer"] = timer is not None and not timer.isActive()
+
+    # 3. FilterBar 空帧保护与隐藏/关闭停表
+    bar = page.bar
+    bar.show()
+    app.processEvents()
+    bar.set_busy(True)
+    checks["FilterBar set_busy(True) 启动 _spin_timer"] = bar._spin_timer.isActive()
+    bar.hide()
+    app.processEvents()
+    checks["FilterBar hide 后停止 _spin_timer"] = not bar._spin_timer.isActive()
+    bar.show()
+    bar.set_busy(True)
+    bar.close()
+    app.processEvents()
+    checks["FilterBar close 后停止 _spin_timer"] = not bar._spin_timer.isActive()
+
+    saved_spin = bar._spin
+    try:
+        bar._spin = []
+        ok_empty = True
+        try:
+            bar.set_busy(True)
+            bar._spin_tick()
+        except IndexError:
+            ok_empty = False
+        checks["FilterBar 空帧 set_busy(True)/_spin_tick 不抛 IndexError 且不启表"] = (
+            ok_empty and not bar._spin_timer.isActive())
+    finally:
+        bar._spin = saved_spin
+        bar.set_busy(False)
+
+    page.close()
+    page.deleteLater()
+    app.processEvents()
+
+
 def main():
     app = QApplication(["test_qt_matches"])
     checks = {}
@@ -1239,6 +1317,7 @@ def main():
     window_checks(checks)
     px_checks(page, checks)
     evidence_tip_checks(page, checks)
+    signal_note_timer_checks(conn, checks)
 
     ok = report(checks)
     app.processEvents()
