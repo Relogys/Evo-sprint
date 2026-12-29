@@ -527,13 +527,102 @@ def locked_checks():
     return out
 
 
+def connection_close_checks():
+    """契约测试：临时 SQLite 连接在离开作用域时精确关闭 1 次，外部借用连接不被关闭。"""
+    import qt_notices_small as NS  # noqa: PLC0415
+    import qt_settings as TS  # noqa: PLC0415
+    import screenshots  # noqa: PLC0415
+    import storage  # noqa: PLC0415
+    from unittest.mock import patch  # noqa: PLC0415
+
+    class _TrackedConn(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.close_count = 0
+
+        def close(self):
+            self.close_count += 1
+            super().close()
+
+    real_connect = sqlite3.connect
+    opened: list[_TrackedConn] = []
+
+    def tracked_connect(*args, **kwargs):
+        kwargs.setdefault("factory", _TrackedConn)
+        conn = real_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    out = {}
+    with patch("sqlite3.connect", side_effect=tracked_connect):
+        opened.clear()
+        TS._data_desc()
+        out["_data_desc 临时连接精确关闭 1 次"] = len(opened) == 1 and opened[0].close_count == 1
+
+        opened.clear()
+        S.collect()
+        out["qt_shots.collect 无入参临时连接精确关闭 1 次"] = (
+            len(opened) >= 1 and all(c.close_count == 1 for c in opened)
+        )
+
+        opened.clear()
+        with patch.object(screenshots, "usage", side_effect=RuntimeError("boom")):
+            err = S.collect()
+        out["qt_shots.collect 异常路径仍关闭临时连接"] = (
+            "error" in err and len(opened) == 1 and opened[0].close_count == 1
+        )
+
+        opened.clear()
+        ext_conn = storage.connect(TMP / "ext_shots.db")
+        opened.clear()
+        try:
+            S.collect(ext_conn)
+            out["qt_shots.collect 外部连接不关闭且自建连接均关闭"] = (
+                ext_conn.close_count == 0 and all(c.close_count == 1 for c in opened)
+            )
+        finally:
+            ext_conn.close()
+
+        opened.clear()
+        NS.season_mode()
+        out["qt_notices_small.season_mode 临时连接精确关闭 1 次"] = (
+            len(opened) == 1 and opened[0].close_count == 1
+        )
+
+        page = TS.SettingsPage(data=TS.collect(shown={"video": True}))
+        try:
+            opened.clear()
+            with page._open_conn() as temp_conn:
+                has_row_factory = temp_conn.row_factory is sqlite3.Row
+            out["SettingsPage._open_conn 无窗口连接时关闭 1 次并设 row_factory"] = (
+                has_row_factory and len(opened) == 1 and opened[0].close_count == 1
+            )
+
+            win_conn = storage.connect(TMP / "win_conn.db")
+            page._conn = win_conn
+            opened.clear()
+            try:
+                with page._open_conn() as borrowed:
+                    same_conn = borrowed is win_conn
+                shots_borrowed = page._shots_conn() is win_conn
+                out["SettingsPage._open_conn 与 _shots_conn 复用窗口连接且不关闭"] = (
+                    same_conn and shots_borrowed and win_conn.close_count == 0 and len(opened) == 0
+                )
+            finally:
+                del page._conn
+                win_conn.close()
+        finally:
+            page.deleteLater()
+    return out
+
+
 def main():
     global app
     app = QApplication.instance() or QApplication(sys.argv[:1])
     groups = [("① 纯逻辑", logic_checks), ("② 照尺子自查", template_checks),
               ("③ ShotsBlock 三档", widget_checks), ("④ 挂进设置页", attach_checks),
               ("⑤ 确认框那条链", confirm_flow), ("⑥ 真数真删", real_checks),
-              ("⑦ 用源码运行那一态", locked_checks)]
+              ("⑦ 用源码运行那一态", locked_checks), ("⑧ SQLite 连接关闭契约", connection_close_checks)]
     good = total = 0
     for title, fn in groups:
         try:

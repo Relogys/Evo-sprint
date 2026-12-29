@@ -32,7 +32,7 @@
 import os
 from datetime import date
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QMetaMethod, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel,
                                QPushButton, QScrollArea, QSizePolicy, QTableView, QVBoxLayout, QWidget)
 
@@ -135,17 +135,17 @@ class FavNote(_Themed, QFrame):
         self.close_btn.setToolTip("关闭")
         self.close_btn.clicked.connect(self.hide)
         box.addWidget(self.close_btn)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._maybe_hide)
         self.setVisible(False)
 
     def show_note(self, text, video_id=None, *, match_id=None, enabled=None):
         """`:4-12` 那一条。`shortcut` 那一档还要 `match_id` + `enabled`（`:7` 那颗的字随它换）。"""
         self.label.setText(text)
         self.video_id = video_id
-        self.watch_btn.setVisible(bool(video_id))
-        if match_id is not None:
-            self.fav_match_id = match_id
-        if enabled is not None:
-            self.fav_enabled = bool(enabled)
+        self.fav_match_id = match_id
+        self.fav_enabled = True if enabled is None else bool(enabled)
         #: `{% if shortcut %}`：有那一档就把「查看录像」换成那颗按钮
         shortcut = self.fav_match_id is not None
         self.fav_btn.setText(FOR_ON if self.fav_enabled else FOR_OFF)
@@ -157,8 +157,16 @@ class FavNote(_Themed, QFrame):
         self.watch_btn.setVisible(bool(video_id) and not shortcut)
         self.setVisible(True)
         self.raise_()
-        QTimer.singleShot(NOTE_SECS * 1000, self._maybe_hide)
+        self._hide_timer.start(NOTE_SECS * 1000)
         return self.label.text()
+
+    def hideEvent(self, event):
+        self._hide_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._hide_timer.stop()
+        super().closeEvent(event)
 
     def _picked_favorite(self):
         """`:7` 那颗：发 `favorite_picked`（页面那侧接 `toggle_star`）。"""
@@ -846,13 +854,9 @@ class MatchesPage(_Themed, QWidget):
         vid = str(video_id or "").strip()
         if not vid.isdigit():
             vid = ""
-        sig = self.__class__.watch_video
-        try:
-            if sig.receivers(sig) > 0:
-                sig.emit(vid)
-                return
-        except (TypeError, AttributeError):
-            pass
+        if self.isSignalConnected(QMetaMethod.fromSignal(self.watch_video)):
+            self.watch_video.emit(vid)
+            return
         if not vid:
             return  # id 是空的：网页那边只会给出 ?v=None，没意义，切页就够了
         url = f"http://127.0.0.1:{panel_port()}/recordings?v={vid}"

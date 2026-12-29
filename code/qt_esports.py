@@ -412,6 +412,7 @@ __all__ = ['LIVE_ASK', 'live_statuses', 'avatar_pixmap',  # 第 83 轮加的三�
            "DIALOG_DESC", "DIALOG_NO", "DIALOG_YES", "FollowNotifyDialog", "ST_REFRESH"]  # `:131` 那颗刷新
 
 # ---------- Qt 那一半 ----------
+import shiboken6
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap
 # ⚠ 第 116 轮 ruff 抓出来六个从来没用的（`time`、`QPen`、`QCheckBox`、`QFileDialog`、
@@ -916,7 +917,7 @@ class StreamerCard(_Themed, QFrame):
             widget.setStyleSheet(f"color: {colors['muted']}; font-size: 11px;")
 
 
-class FollowNotifyDialog(QDialog):
+class FollowNotifyDialog(_Themed, QDialog):
     """`_esports_follow.html:15-30` 那个 `follow_dialog`：第一次关注别人时问一句「开播时通知你？」。
 
     网页那边是 `toggle()` 里 `on && cfg.notify === null && !asked` 那一支（`:76`）——
@@ -1594,6 +1595,25 @@ class EsportsPage(_Themed, QWidget):
             self._loaded = True
             self.reload()
 
+    def _stop_timers(self):
+        for attr in ("_live_timer", "_pick_hint_t", "_msg_timer"):
+            timer = getattr(self, attr, None)
+            if timer is not None and shiboken6.isValid(timer):
+                timer.stop()
+
+    def hideEvent(self, event):
+        self._stop_timers()
+        QWidget.hideEvent(self, event)
+
+    def closeEvent(self, event):
+        self._stop_timers()
+        self._live_pending = False
+        dialog = getattr(self, "_follow_dialog", None)
+        if dialog is not None and shiboken6.isValid(dialog):
+            dialog.close()
+        self._follow_dialog = None
+        QWidget.closeEvent(self, event)
+
     def set_filter(self, live_only=None):
         """`:160` 那颗「只看开播」（`:561-565` 那颗 + `:386-396` `applyFilter()`）。
 
@@ -1663,7 +1683,7 @@ class EsportsPage(_Themed, QWidget):
 
     def resizeEvent(self, event):
         QWidget.resizeEvent(self, event)
-        QTimer.singleShot(0, self._place_streamers)
+        QTimer.singleShot(0, self, self._place_streamers)
         return self
 
     def eventFilter(self, obj, event):
@@ -1674,7 +1694,7 @@ class EsportsPage(_Themed, QWidget):
         `st_avail` 停在 1266、算成 4 列，`inner` 后来才变成 1010 —— 而 `inner` 缩的时候
         **页面自己不再发 resizeEvent**，就这么卡住了）。"""
         if obj is self._inner and event.type() == QEvent.Type.Resize:
-            QTimer.singleShot(0, self._place_streamers)
+            QTimer.singleShot(0, self, self._place_streamers)
         return QWidget.eventFilter(self, obj, event)
 
     def _st_columns(self, avail):
@@ -1690,11 +1710,20 @@ class EsportsPage(_Themed, QWidget):
         ⚠ 宽度还在追的时候就**再排一次**：`resizeEvent` 到这一页时滚动区里面那个 `inner`
         还没跟着缩，一次 `singleShot(0)` 有可能读到上一帧的宽度（探针量到 1440 → 1100
         那一趟停在 4 列，1184 那一帧算出来的）。"""
-        avail = self._inner.width() if getattr(self, "_inner", None) is not None else self.width()
+        if not shiboken6.isValid(self):
+            return 0
+        inner = getattr(self, "_inner", None)
+        st_grid = getattr(self, "st_grid", None)
+        st_off_grid = getattr(self, "st_off_grid", None)
+        if not (inner is not None and shiboken6.isValid(inner)
+                and st_grid is not None and shiboken6.isValid(st_grid)
+                and st_off_grid is not None and shiboken6.isValid(st_off_grid)):
+            return 0
+        avail = inner.width()
         was = getattr(self, "st_avail", None)
         if was != avail:
             self.st_avail = avail
-            QTimer.singleShot(0, self._place_streamers)
+            QTimer.singleShot(0, self, self._place_streamers)
         columns = self._st_columns(avail)
         # ⚠ 第 113 轮：原来这儿有一句「列数没变就 return」—— 两堆分好以后，
         # 谁在播一变（`set_statuses` → `_place_streamers`）两堆的内容就变了，
@@ -1763,7 +1792,11 @@ class EsportsPage(_Themed, QWidget):
         widget，所以照同样的规则各画一份（`set_data` 和 `set_statuses` 各调一次）。"""
         wanted = self._follow_wanted()
         for key in list(self.st_cards):
-            self.st_cards[key].setParent(None)
+            card = self.st_cards[key]
+            if shiboken6.isValid(card):
+                card.setParent(None)
+                card.hide()
+                card.deleteLater()
         self.st_cards = {}
         for item in self._data.get("streamers") or []:
             card = StreamerCard(self)
@@ -2031,6 +2064,10 @@ class EsportsPage(_Themed, QWidget):
             self._live_box = box
 
         threading.Thread(target=work, name="evo-live", daemon=True).start()
+        old_timer = getattr(self, "_live_timer", None)
+        if old_timer is not None and shiboken6.isValid(old_timer):
+            old_timer.stop()
+            old_timer.deleteLater()
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(400)
         self._live_timer.timeout.connect(self._live_tick)
@@ -2042,16 +2079,21 @@ class EsportsPage(_Themed, QWidget):
 
         60 秒就是 `panel_esports.STATUS_SECONDS` —— 网页那边页面每 60 秒问一次，
         壳里这个上限跟它对齐。218 个直播间实测 11–20 秒回来，卡太紧会误报「没查到」。"""
+        if not shiboken6.isValid(self):
+            return None
         self._live_wait = getattr(self, "_live_wait", 0) + 1
         box = getattr(self, "_live_box", None)
+        timer = getattr(self, "_live_timer", None)
         if box is None:
             if self._live_wait > 150:
-                self._live_timer.stop()
+                if timer is not None and shiboken6.isValid(timer):
+                    timer.stop()
                 self._live_pending = False
                 self.st_count.setText("没查到谁在播，可能是网络连不上")
                 self.set_statuses({})   # 每张卡照网页 `paint(card, undefined)` 写「没查到」
             return None
-        self._live_timer.stop()
+        if timer is not None and shiboken6.isValid(timer):
+            timer.stop()
         self._live_pending = False
         if box.get("error"):
             self.st_count.setText("没查到谁在播，可能是网络连不上")

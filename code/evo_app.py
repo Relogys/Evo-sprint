@@ -915,23 +915,29 @@ class PanelServer:
             url = self._start_server()
             if url is None or not window:
                 return url
-            import qt_shell
+        import qt_shell
 
-            if qt_shell.is_open():
-                qt_shell.focus_window()
-                return url
-            import notice_center  # 新开窗口（不是调到前面）：窗口画的第一页弹公告卡片（2026-12-07 用户定的）
-
-            notice_center.request_open()
-            try:
-                qt_shell.open_window(url=url, on_closed=self._window_closed)
-            except Exception:  # noqa: BLE001 窗口建不起来：至少用浏览器给玩家看战绩
-                _write_log(self.log, f"Evo 窗口打不开，改用浏览器打开面板。原因：\n{traceback.format_exc()}",
-                           logging.ERROR)
-                webbrowser.open(url)
-                return url
-            evo_usage.mark(os.getpid(), "window")
+        if self._closing:
+            return None
+        if qt_shell.is_open():
+            qt_shell.focus_window()
             return url
+        import notice_center  # 新开窗口（不是调到前面）：窗口画的第一页弹公告卡片（2026-12-07 用户定的）
+
+        notice_center.request_open()
+        try:
+            qt_shell.open_window(url=url, on_closed=self._window_closed)
+        except Exception:  # noqa: BLE001 窗口建不起来：至少用浏览器给玩家看战绩
+            _write_log(self.log, f"Evo 窗口打不开，改用浏览器打开面板。原因：\n{traceback.format_exc()}",
+                       logging.ERROR)
+            if not self._closing:
+                webbrowser.open(url)
+            return url
+        if self._closing:
+            qt_shell.close_window()
+            return None
+        evo_usage.mark(os.getpid(), "window")
+        return url
 
     def _window_closed(self):
         """窗口线程报告：用户关掉了窗口（Evo 还在托盘里）。"""
@@ -968,13 +974,14 @@ class PanelServer:
             if self._closing:
                 return
             self._closing = True
-            import qt_shell
+            server = self._server
+            self._server = None
+        import qt_shell
 
-            qt_shell.close_window()  # 窗口那个线程退出（不是 terminate：Qt 的清理要跑完）
-            if self._server is not None:
-                self._server.shutdown()
-                self._server.server_close()
-        if self._server is not None:
+        qt_shell.close_window()  # 窗口那个线程退出（不是 terminate：Qt 的清理要跑完）
+        if server is not None:
+            server.shutdown()
+            server.server_close()
             from panel_recordings import recording_test
 
             recording_test.close()

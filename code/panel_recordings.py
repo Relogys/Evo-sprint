@@ -2414,6 +2414,7 @@ class MicTest:
     def __init__(self):
         self.lock = threading.Lock()
         self.check, self.count = None, 0
+        self._starting = False
 
     def clean(self, keep=None):
         """删掉以前的测试录音（被占着删不掉的跳过，下次再删）。"""
@@ -2424,20 +2425,33 @@ class MicTest:
     def start(self, device=""):
         """device：录哪个麦克风（""= Windows 默认）；现在没连着的录 Windows 默认，和对局里一样（obs_engine._check_device）。"""
         with self.lock:
-            if self.check is not None and self.check.state in ("starting", "recording"):
+            if self._starting or (self.check is not None and self.check.state in ("starting", "recording")):
                 return "正在录，等这一段录完"
+            self._starting = True
+        try:
             obs_dir = _obs_dir()
             if obs_dir is None:
                 return NO_OBS
             if device:
                 ids = {d["id"] for d in _microphones()}
                 device = device if not ids or device in ids else ""
-            self.count += 1
-            folder = MIC_TEST_DIR / f"evo_mic_test_{os.getpid()}_{self.count}"
             self.clean()
-            self.check = (MIC_CHECK or obs_engine.MicCheck)(obs_dir, folder, MIC_TEST_SECONDS, device=device)
-            self.check.start()
+            with self.lock:
+                self.count += 1
+                folder = MIC_TEST_DIR / f"evo_mic_test_{os.getpid()}_{self.count}"
+            check = (MIC_CHECK or obs_engine.MicCheck)(obs_dir, folder, MIC_TEST_SECONDS, device=device)
+            with self.lock:
+                prev = self.check
+                self.check = check
+                try:
+                    check.start()
+                except BaseException:
+                    self.check = prev
+                    raise
             return None
+        finally:
+            with self.lock:
+                self._starting = False
 
     @property
     def path(self):
@@ -2466,6 +2480,7 @@ class RecordingTest:
         self.check = None
         self.prefix = f"evo_record_test_{os.getpid()}_"
         self.closing = False
+        self._starting = False
 
     def clean(self, keep=None):
         for folder in RECORD_TEST_DIR.glob(f"{self.prefix}*"):
@@ -2477,18 +2492,37 @@ class RecordingTest:
         with self.lock:
             if self.closing:
                 return "Evo 正在退出"
-            if self.check is not None and self.check.is_alive():
+            if self._starting or (self.check is not None and self.check.is_alive()):
                 return "正在试录，等这一段录完"
+            self._starting = True
+        folder = None
+        started = False
+        try:
             self.clean()
             try:
                 folder = Path(tempfile.mkdtemp(prefix=self.prefix, dir=RECORD_TEST_DIR))
             except OSError as e:
                 log.info("试录结果：失败：无法创建临时目录（%s）", e)
                 return "无法创建试录的临时目录"
-            self.check = obs_engine.RecordingCheck(app_settings.load(), folder, DATA_DIR,
-                                                   obs_dir=_obs_dir(), log=log.info)
-            self.check.start()
-            return None
+            check = obs_engine.RecordingCheck(app_settings.load(), folder, DATA_DIR,
+                                              obs_dir=_obs_dir(), log=log.info)
+            with self.lock:
+                if self.closing:
+                    return "Evo 正在退出"
+                prev = self.check
+                self.check = check
+                try:
+                    check.start()
+                except BaseException:
+                    self.check = prev
+                    raise
+                started = True
+                return None
+        finally:
+            with self.lock:
+                self._starting = False
+            if not started and folder is not None:
+                shutil.rmtree(folder, ignore_errors=True)
 
     def stop(self, keep):
         with self.lock:

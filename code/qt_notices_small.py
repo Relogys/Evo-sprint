@@ -20,6 +20,7 @@ C c A a Z z` 都有。所以这一轮顺手写一个**极简 SVG 片段解析**�
 要留成虚线（`Qt.PenStyle.DashLine`）。
 """
 
+from contextlib import closing
 import re
 
 # ---------- 一、录入历史赛季数据（_season_import 78 行）----------
@@ -1334,8 +1335,8 @@ def season_mode():
         import storage
 
         path = account_store.active_db(storage.DB_PATH)
-        conn = storage.connect(path)
-        rows = storage.season_rows(conn, "pending")
+        with closing(storage.connect(path)) as conn:
+            rows = storage.season_rows(conn, "pending")
         # `_mine` 那两句是 `account_id_fn()` / `account_names()` —— `panel_app.py:323-324` 设的
         # 两个 lambda，读的是 Flask 的 `current_account`。壳里 import 过 `panel_app` 就设上了，
         # 一调就抛（`tools/qt_flask.py` 量的就是这条）。待核对几项只影响「读到 N 项」那一行

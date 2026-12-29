@@ -296,43 +296,45 @@ class ObsClient:
             self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         except OSError:
             raise ObsError(f"连不上 OBS 的控制接口（OBS 没开着，或者控制接口没打开：{ENABLE_HINT}）") from None
-        key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall((f"GET / HTTP/1.1\r\nHost: {self.host}:{self.port}\r\nUpgrade: websocket\r\n"
-                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-                           f"Sec-WebSocket-Protocol: obswebsocket.json\r\n\r\n").encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            head += self._recv_some()
-            if len(head) > 65536:
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.sock.sendall((f"GET / HTTP/1.1\r\nHost: {self.host}:{self.port}\r\nUpgrade: websocket\r\n"
+                               f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                               f"Sec-WebSocket-Protocol: obswebsocket.json\r\n\r\n").encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += self._recv_some()
+                if len(head) > 65536:
+                    raise ObsError("OBS 的回答不对")
+            head, _, self.buf = head.partition(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:])}
+            accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+            if " 101 " not in lines[0] + " " or headers.get("sec-websocket-accept") != accept:
+                raise ObsError(f"这个端口（{self.port}）上不是 OBS 的控制接口")
+            # obs-websocket 5：Hello（op 0）→ Identify（op 1，带密码算出来的鉴权串）→ Identified（op 2）
+            hello = self._recv_json()
+            if hello.get("op") != 0:
                 raise ObsError("OBS 的回答不对")
-        head, _, self.buf = head.partition(b"\r\n\r\n")
-        lines = head.decode("latin-1").split("\r\n")
-        headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:])}
-        accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
-        if " 101 " not in lines[0] + " " or headers.get("sec-websocket-accept") != accept:
+            self.hello = hello.get("d") or {}
+            identify = {"rpcVersion": 1, "eventSubscriptions": EVENTS_OUTPUTS}
+            auth = self.hello.get("authentication")
+            if auth:
+                if not self.password:
+                    raise ObsError("OBS 的控制接口要密码：点设置页的\"从 OBS 读取\"")
+                secret = base64.b64encode(hashlib.sha256((self.password + auth["salt"]).encode()).digest()).decode()
+                identify["authentication"] = base64.b64encode(
+                    hashlib.sha256((secret + auth["challenge"]).encode()).digest()).decode()
+            self._send_json({"op": 1, "d": identify})
+            while True:
+                msg = self._recv_json()
+                if msg.get("op") == 2:
+                    return self
+                if msg.get("op") == 5:
+                    self.events.append(msg.get("d") or {})
+        except BaseException:
             self.close()
-            raise ObsError(f"这个端口（{self.port}）上不是 OBS 的控制接口")
-        # obs-websocket 5：Hello（op 0）→ Identify（op 1，带密码算出来的鉴权串）→ Identified（op 2）
-        hello = self._recv_json()
-        if hello.get("op") != 0:
-            raise ObsError("OBS 的回答不对")
-        self.hello = hello.get("d") or {}
-        identify = {"rpcVersion": 1, "eventSubscriptions": EVENTS_OUTPUTS}
-        auth = self.hello.get("authentication")
-        if auth:
-            if not self.password:
-                self.close()
-                raise ObsError("OBS 的控制接口要密码：点设置页的\"从 OBS 读取\"")
-            secret = base64.b64encode(hashlib.sha256((self.password + auth["salt"]).encode()).digest()).decode()
-            identify["authentication"] = base64.b64encode(
-                hashlib.sha256((secret + auth["challenge"]).encode()).digest()).decode()
-        self._send_json({"op": 1, "d": identify})
-        while True:
-            msg = self._recv_json()
-            if msg.get("op") == 2:
-                return self
-            if msg.get("op") == 5:
-                self.events.append(msg.get("d") or {})
+            raise
 
     def close(self):
         if self.sock is not None:

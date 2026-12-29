@@ -11,6 +11,7 @@ style_base.css:592、style_esports.css:57/:96/:98）。壳里 widget 级
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -18,6 +19,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "code"))
 sys.path.insert(0, str(_ROOT / "tools"))
 sys.path.insert(0, str(_ROOT / "tests"))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from fake_game import report  # noqa: E402  要在项目代码之前导入
 
@@ -116,4 +118,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(0 if main() else 1)

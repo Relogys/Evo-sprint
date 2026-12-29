@@ -358,7 +358,19 @@ class WaterCanvas(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(80)
         self._timer.timeout.connect(self.paint)
-        self._timer.start()
+
+    def showEvent(self, event):
+        QWidget.showEvent(self, event)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        QWidget.hideEvent(self, event)
+
+    def closeEvent(self, event):
+        self._timer.stop()
+        QWidget.closeEvent(self, event)
 
     # ---------- 状态 ----------
     def level(self):
