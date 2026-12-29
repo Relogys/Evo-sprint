@@ -466,10 +466,13 @@ def build_player(parent=None, danmaku=False, source=None):
         player.setVideoOutput(widget)
         if hasattr(player, "setAudioOutput"):
             try:
-                player.setAudioOutput(QAudioOutput())
+                audio = QAudioOutput(player)
+                host._audio = audio
+                player.setAudioOutput(audio)
             except Exception:  # noqa: BLE001  老一点的多媒体后端没有这个
-                pass
+                host._audio = None
         host._player = player
+        host._sync_audio()
         host.set_video(widget)
         if source is not None:
             host.set_source(source)
@@ -748,6 +751,7 @@ class WatchPlayer(_T2, QFrame):
         # 文件头那句「QtMultimedia 的 QVideoWidget 自带 FFmpeg，FLV 和 TS 都能放」
         # 写在注释里，`code/qt_watch.py` 里 `QVideoWidget(` 一次都没出现（第 96 轮）
         self._player = None
+        self._audio = None
         self._paused = True
         self._muted = False
         self._mute_all = False  # 玩家点的那个静音（模板 615 saved("evo-watch-muted")），和这一格现在的状态分开记
@@ -852,6 +856,18 @@ class WatchPlayer(_T2, QFrame):
         """`build_player()` 建的那个 `QMediaPlayer`；没装 QtMultimedia 是 None。"""
         return self._player
 
+    def set_position(self, ms):
+        player = self._player
+        if player is not None:
+            player.setPosition(int(max(0, ms)))
+        return self
+
+    def position(self):
+        player = self._player
+        if player is not None:
+            return player.position() / 1000.0
+        return 0.0
+
     def set_source(self, source):
         """喂一个播放源：`QUrl`（本地文件、网址）、`QIODevice`
         （`qt_watch_stream.StreamDevice`，看直播那一格本机中转的字节）、`None`（清掉）。
@@ -941,11 +957,19 @@ class WatchPlayer(_T2, QFrame):
         self.show_bar()
         return want
 
+    def _sync_audio(self):
+        audio = getattr(self, "_audio", None)
+        if audio is None:
+            return
+        audio.setMuted(bool(self._muted))
+        audio.setVolume(float(self._volume))
+
     def toggle_mute(self):
         self._muted = not self._muted
         if not self._muted and self._volume == 0:
             self._volume = 0.5
         self.bar.show_sound(self._muted, self._volume)
+        self._sync_audio()
         return self
 
     def set_volume(self, value, remember=False):
@@ -954,6 +978,7 @@ class WatchPlayer(_T2, QFrame):
         self._volume = volume_of(value)
         self._muted = self._volume == 0
         self.bar.show_sound(self._muted, self._volume)
+        self._sync_audio()
         if remember:
             save_volume(self._volume)
         return self
@@ -967,6 +992,7 @@ class WatchPlayer(_T2, QFrame):
     def set_muted(self, muted):
         self._muted = bool(muted)
         self.bar.show_sound(self._muted, self._volume)
+        self._sync_audio()
         return self
 
     def apply_mute(self, multi, index, focus):
