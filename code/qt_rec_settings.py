@@ -925,7 +925,7 @@ def save_row(section, key, value):
     if key == "quality":
         which, got = value if isinstance(value, tuple) else (None, value)
         rules = recorder.load_rules()
-        if which in (None, "size", "fps", "quality", "codec", "kbps"):
+        if which in ("size", "fps", "quality", "codec", "kbps"):
             if which == "size" and str(got) not in rules["sizes"]:
                 return "没保存：选项不对，刷新一下页面再试"
             if which == "fps" and int(got) not in rules["fps"]:
@@ -989,7 +989,7 @@ def save_row(section, key, value):
         return _move_start()
     if key in ("mic_test", "test"):
         return _test_write(section, key)
-    if key in ("test_stop", "test_delete", "test_open", "test_replay", "mic_replay"):
+    if key in ("test_stop", "test_cancel", "test_delete", "test_open", "test_replay", "mic_replay"):
         return _test_extra(section, key, value)
     return None
 
@@ -1064,9 +1064,11 @@ def _folder_write(section, value):
     if value == "reset":
         app_settings.set_value("recording_dir", None)
         return "改回默认位置了"
+    from PySide6.QtCore import Qt  # noqa: PLC0415
     from PySide6.QtWidgets import QFileDialog  # noqa: PLC0415
 
     dlg = QFileDialog(section)
+    dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dlg.setWindowTitle("选择录像保存位置")
     dlg.setFileMode(QFileDialog.FileMode.Directory)
     dlg.setOption(QFileDialog.Option.DontUseNativeDialog, False)
@@ -2096,6 +2098,12 @@ class RecPanel(QScrollArea):
         """收起就停（切到别的页那 250 ms 还在读盘的话，白读一整晚）。"""
         super().hideEvent(event)
         self._test_t.stop()
+        self._move_t.stop()
+
+    def closeEvent(self, event):
+        self._test_t.stop()
+        self._move_t.stop()
+        super().closeEvent(event)
 
     def _changed(self, key, value):
         """那一行存下去（第 112 轮以前这里只写一行 `f"{key} = {value}"`，
@@ -2106,7 +2114,7 @@ class RecPanel(QScrollArea):
         #: ⚠ 第 115 轮：试录那一组按状态轮流露（模板 `:86-95` 那串 `{% if %}`），
         #: 存完照 `recording_test.status()` 再摆一次 —— 网页那边是每 250 ms 读一遍
         btns = getattr(self.section, "_test_btns", None)
-        if btns and key in ("test", "test_stop", "test_open", "test_delete", "test_replay"):
+        if btns and key in ("test", "test_stop", "test_cancel", "test_open", "test_delete", "test_replay"):
             try:
                 import panel_recordings as PR
                 self.section._test_state(btns, PR.recording_test.status())

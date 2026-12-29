@@ -461,6 +461,7 @@ class EvoWindow(
         self._building = set()  # 正在摆骨架等下一帧的页（第 61 轮切页卡顿）
         self._stubs = {}  # key -> 那张骨架（ComingPage note=…），换完就删
         self._rounded = False
+        self._shell_visible = False
         #: 窗口关掉时告诉托盘（qt_shell 传的；退出程序时 PanelServer 先置 _closing，就不会调）
         self.on_closed = None
         self.focus_requested.connect(self.bring_to_front)
@@ -899,8 +900,6 @@ class EvoWindow(
 
             page.set_data(qt_esports_watch.live_view(event_id, solo=solo,
                                                      custom_ids=self._watch_custom or None))
-            page.asked_back.connect(lambda: self.show_page("esports.page"))
-            page.asked_status.connect(lambda: self._watch_status(page))
         return page
 
     def _delete_recording(self, payload, page=None):
@@ -1199,6 +1198,10 @@ class EvoWindow(
 
     def showEvent(self, event):
         super().showEvent(event)
+        import qt_shell
+
+        self._shell_visible = True
+        qt_shell.set_visible(self, True)
         if not self._rounded:
             self._rounded = True
             qt_chrome.round_corners(self)  # Win11 四角圆角要等窗口有了 HWND 才设得上
@@ -1216,7 +1219,19 @@ class EvoWindow(
         func()
 
     def closeEvent(self, event):
-        """用户关窗口：告诉托盘（Evo 还在托盘里）。只报一次。"""
+        """用户关窗口：停表并告诉托盘（Evo 还在托盘里）。只报一次。"""
+        import qt_shell
+
+        for timer in (
+            getattr(self, "_usage_timer", None),
+            getattr(self, "_unread_timer", None),
+            getattr(self, "_update_timer", None),
+            getattr(getattr(self, "sidebar", None), "_auto_timer", None),
+        ):
+            if timer is not None:
+                timer.stop()
+        self._shell_visible = False
+        qt_shell.set_visible(self, False)
         super().closeEvent(event)
         callback, self.on_closed = self.on_closed, None
         if callback is not None:
