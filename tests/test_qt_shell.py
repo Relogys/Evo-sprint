@@ -905,6 +905,156 @@ def startup_checks(db_path):
     return out
 
 
+def lifecycle_cleanup_checks(db_path):
+    """Qt 壳退出清理、定时器停表、跨线程状态查询与外部连接归属契约。"""
+    import sqlite3
+    import threading
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QIcon, QPixmap
+
+    import qt_settings
+    import qt_shell
+
+    out = {}
+    QApplication.instance() or QApplication([])
+    visible_called = []
+    thread_results = {}
+    timers_after_close = {}
+    owned_conn_box = []
+
+    def on_shown():
+        win = qt_shell._state.get("window")
+        if win is None:
+            return
+        owned_conn_box.append(win._conn)
+        win._update_timer.start(60_000)
+        win.sidebar._auto_timer.start(60_000)
+        qt_theme._LEGEND_PIXMAPS[("_test_cache", "#FFFFFF", 18)] = QPixmap(4, 4)
+        qt_theme._ICONS[("_test_icon", "dark", 18, 12)] = QIcon()
+        qt_settings._AVATAR_PIXMAPS[("_test_avatar", 24)] = QPixmap(4, 4)
+
+        def fail_visible():
+            visible_called.append(True)
+            return True
+
+        win.isVisible = fail_visible
+
+        def probe():
+            thread_results["is_open"] = qt_shell.is_open()
+            thread_results["wait_hit"] = qt_shell.wait(timeout=0.1) is win
+            thread_results["focus"] = qt_shell.focus_window()
+
+        worker = threading.Thread(target=probe, daemon=True)
+        worker.start()
+        worker.join(5)
+
+        prev_closed = win.on_closed
+
+        def record_closed():
+            timers_after_close["usage"] = win._usage_timer.isActive()
+            timers_after_close["unread"] = win._unread_timer.isActive()
+            timers_after_close["update"] = win._update_timer.isActive()
+            timers_after_close["sidebar_auto"] = win.sidebar._auto_timer.isActive()
+            if prev_closed is not None:
+                prev_closed()
+
+        win.on_closed = record_closed
+        win.close()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.quit()
+
+    QTimer.singleShot(0, on_shown)
+    qt_shell.run_window(url=None, conn=None)
+
+    owned_conn = owned_conn_box[0] if owned_conn_box else None
+    conn_closed = False
+    if owned_conn is not None:
+        try:
+            owned_conn.execute("SELECT 1")
+        except sqlite3.ProgrammingError:
+            conn_closed = True
+
+    out["退出清理：_LEGEND_PIXMAPS 已清空"] = len(qt_theme._LEGEND_PIXMAPS) == 0
+    out["退出清理：_ICONS 已清空"] = len(qt_theme._ICONS) == 0
+    out["退出清理：_AVATAR_PIXMAPS 已清空"] = len(qt_settings._AVATAR_PIXMAPS) == 0
+    out["退出清理：壳层自建 SQLite 连接已关闭"] = conn_closed
+    out["退出清理：四个主窗口定时器全部停止"] = (
+        bool(timers_after_close) and all(active is False for active in timers_after_close.values()))
+    out["跨线程安全：is_open/wait/focus_window 不触发 isVisible()"] = (
+        thread_results.get("is_open") is True
+        and thread_results.get("wait_hit") is True
+        and thread_results.get("focus") is True
+        and not visible_called)
+    out["退出清理：关闭后 is_open() 返回 False"] = qt_shell.is_open() is False
+
+    # 重建 QApplication 供后续外部连接归属断言及同进程其余测试使用
+    QApplication.instance() or QApplication([])
+    ext_conn = storage.connect(Path(db_path))
+    try:
+        def close_ext():
+            win = qt_shell._state.get("window")
+            if win is not None:
+                win.close()
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.quit()
+
+        QTimer.singleShot(0, close_ext)
+        qt_shell.run_window(url=None, conn=ext_conn)
+        ext_alive = False
+        try:
+            ext_alive = ext_conn.execute("SELECT 1").fetchone()[0] == 1
+        except sqlite3.ProgrammingError:
+            ext_alive = False
+        out["连接归属：外部传入 conn 不会被壳层越权关闭"] = ext_alive
+    finally:
+        try:
+            ext_conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        QApplication.instance() or QApplication([])
+    return out
+
+
+def watch_signal_dedup_checks(conn):
+    """多次调用 EvoWindow.open_watch() 后 asked_back 与 asked_status 各自仅触发一次。"""
+    out = {}
+    app = QApplication.instance() or QApplication([])
+    win = qt_app.EvoWindow(conn)
+    status_hits = []
+    back_hits = []
+    orig_show_page = win.show_page
+
+    def spy_show_page(key, *args, **kwargs):
+        if key == "esports.page":
+            back_hits.append(key)
+            return None
+        return orig_show_page(key, *args, **kwargs)
+
+    win.show_page = spy_show_page
+    win._watch_status = lambda page=None: status_hits.append(page)
+    try:
+        win.open_watch(event_id=None, solo=True)
+        for _ in range(3):
+            app.processEvents()
+        page = None
+        for _ in range(3):
+            page = win.open_watch(event_id=None, solo=True)
+            app.processEvents()
+        if page is not None:
+            page.asked_status.emit()
+            page.asked_back.emit()
+            app.processEvents()
+        out["观赛页：连续 open_watch 3 次后 asked_status 仅触发 1 次"] = page is not None and len(status_hits) == 1
+        out["观赛页：连续 open_watch 3 次后 asked_back 仅触发 1 次"] = page is not None and len(back_hits) == 1
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+    return out
+
+
 def main():
     print("Qt 壳的地基（色值对 CSS、模型、窗口）")
     # QApplication 要在画像素之前就在（QPixmap / QPainter 没有 app 会直接 fastfail）
@@ -925,6 +1075,8 @@ def main():
     checks.update(startup_checks(db_path))  # ⚠ 第 148 轮：启动合并 + 建窗线程异常（评审 #6）
     checks.update(shell_checks(db_path))
     checks.update(db_own_checks())  # ⚠ 第 146 轮：账户隔离库归属（评审 #1）
+    checks.update(watch_signal_dedup_checks(conn))
+    checks.update(lifecycle_cleanup_checks(db_path))
     checks.update(qss_checks())
     return report(checks)
 

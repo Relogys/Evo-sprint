@@ -59,6 +59,7 @@ import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+import shiboken6
 from PySide6.QtCore import (QAbstractItemModel, QModelIndex, QObject, QRectF, QSize, Qt, QTimer,
                             Signal)
 from PySide6.QtCore import QEvent
@@ -1200,9 +1201,18 @@ class _ThumbAsk(QObject):
                     continue
                 image = QImage()
                 if image.load(str(out)):
-                    self.got.emit((key, image))
+                    if not shiboken6.isValid(self):
+                        return
+                    try:
+                        self.got.emit((key, image))
+                    except RuntimeError:
+                        return
         finally:
-            self.done.emit()
+            if shiboken6.isValid(self):
+                try:
+                    self.done.emit()
+                except RuntimeError:
+                    pass
 
 
 class RecordCardDelegate(QStyledItemDelegate):
@@ -1438,11 +1448,11 @@ class RecordCardDelegate(QStyledItemDelegate):
                 if not icon.isNull():
                     painter.drawPixmap(int(rect.x()), int(rect.y()),
                                        int(rect.width()), int(rect.height()), icon)
+                self._stars[index.row()] = rect
             else:
                 painter.setPen(QPen(QColor(palette["muted"]), 2))
                 for i in range(3):
                     painter.drawPoint(int(rect.x() + 8 + i * 5), int(rect.y() + rect.height() / 2))
-            self._stars[index.row()] = rect
         # 时长那一块（右下角）
         clock = str(row.get("clock") or "")
         if clock:
@@ -1576,11 +1586,11 @@ class RecordCardDelegate(QStyledItemDelegate):
                 if not icon.isNull():
                     painter.drawPixmap(int(rect.x()), int(rect.y()),
                                        int(rect.width()), int(rect.height()), icon)
+                self._stars[index.row()] = rect
             else:
                 painter.setPen(QPen(QColor(palette["muted"]), 2))
                 for i in range(3):
                     painter.drawPoint(int(rect.x() + 10 + i * 5), int(rect.center().y()))
-            self._stars[index.row()] = rect
         # ---------- 中间两列 ----------
         body_left = thumb.right() + 12                      # `:111` gap 12
         actions_w = 74 + 12                                  # 星 + "…" + gap
@@ -2111,7 +2121,6 @@ class RecordingsPage(_Themed, QWidget):
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._card_menu)
         self.grid.activated.connect(self._grid_activated)
-        self.grid.doubleClicked.connect(self._grid_activated)
         self._delegate.check.connect(self._check_clicked)
         # ---------- 批量删除条（.rec-bulk-bar：勾上之后出现在网格上面一行） ----------
         bar = QFrame()
@@ -2728,7 +2737,7 @@ class RecordingsPage(_Themed, QWidget):
         box.setObjectName("evoRecDelDialog")
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle(title)
-        box.setText("\n\n".join(lines))
+        box.setText(lines if isinstance(lines, str) else "\n\n".join(lines))
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         box.button(QMessageBox.StandardButton.Yes).setAccessibleName(REC_DELETE_ARIA)   # `:308`
         box.setDefaultButton(QMessageBox.StandardButton.No)
@@ -2789,6 +2798,16 @@ class RecordingsPage(_Themed, QWidget):
 
     def query(self):
         return self._query
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._spin_timer.stop()
+        self._note_t.stop()
+
+    def closeEvent(self, event):
+        self._spin_timer.stop()
+        self._note_t.stop()
+        super().closeEvent(event)
 
 
 def _empty_meta():
