@@ -594,6 +594,10 @@ def alert_checks(conn, out):
         page.maps_card.ask.isVisible() and not page.maps_card.grid.isVisible()
         and "不发送任何战绩" in page.maps_card.ask_text.text())
     page.answer_maps("1")
+    deadline = time.monotonic() + 1.0
+    while getattr(page, "_maps_busy", False) and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
     app.processEvents()
     out["点「显示」：写进设置（True 不是「1」）、切成三格、下载失败写原因"] = (
         app_settings.get(qt_overview.MAPS_SETTING) is True and not page.maps_card.ask.isVisible()
@@ -1739,6 +1743,230 @@ def overview_aria_checks(page, checks):
         print("   裸的：", gaps[:6])
 
 
+def predator_fetch_safety_checks(page, out):
+    """猎杀线后台拉取契约：失败时不递归重试风暴、仅在 Qt 主线程更新卡片、并发重入单飞保护。"""
+    import threading  # noqa: PLC0415
+    from PySide6.QtCore import QThread  # noqa: PLC0415
+
+    app = QApplication.instance()
+    main_thread = app.thread()
+    real_card, real_fetch = predator_line.card, predator_line.fetch
+    real_set_card = page.predator_card.set_card
+
+    fetch_calls = []
+    fetch_done = threading.Event()
+    set_card_threads = []
+    set_card_errors = []
+
+    def fake_fetch():
+        fetch_calls.append(QThread.currentThread())
+        if len(fetch_calls) >= 3:
+            fetch_done.set()
+        return {"ok": False, "error": "网络不通"}
+
+    def fake_card(*_args):
+        # 超过 3 次时熔断 fetch=False 防止未修复基线无限递归卡死测试进程
+        return {**PRED, "val": None, "fetch": len(fetch_calls) < 3, "ask": False}
+
+    def spy_set_card(card, error=None):
+        set_card_threads.append(QThread.currentThread())
+        set_card_errors.append(error)
+        return real_set_card(card, error)
+
+    predator_line.fetch = fake_fetch
+    predator_line.card = fake_card
+    page.predator_card.set_card = spy_set_card
+    try:
+        page._predator_busy = False
+        page._show_predator({**PRED, "val": None, "fetch": True, "ask": False})
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if fetch_calls and not getattr(page, "_predator_busy", False):
+                # 留出短暂窗口观察是否发生二次递归拉取
+                time.sleep(0.08)
+                app.processEvents()
+                if len(fetch_calls) == 1:
+                    break
+            if fetch_done.is_set():
+                time.sleep(0.05)
+                app.processEvents()
+                break
+            time.sleep(0.01)
+
+        out["猎杀线断网失败：最多拉取 1 次无递归风暴"] = len(fetch_calls) == 1
+        out["猎杀线后台回传：set_card 仅在 Qt 主线程调用"] = (
+            bool(set_card_threads) and all(t == main_thread for t in set_card_threads)
+        )
+        out["猎杀线断网失败：错误文案回传到卡片"] = (
+            "网络不通" in set_card_errors and "网络不通" in page.predator_card.error.text()
+        )
+
+        # 单飞保护：正在拉取期间再次触发 _show_predator 不重复拉起新线程
+        block = threading.Event()
+        started = threading.Event()
+        single_calls = []
+
+        def slow_fetch():
+            single_calls.append(1)
+            started.set()
+            block.wait(1.0)
+            return {"ok": False, "error": "超时"}
+
+        predator_line.fetch = slow_fetch
+        predator_line.card = lambda *_args: {**PRED, "val": None, "fetch": False, "ask": False}
+        page._predator_busy = False
+        page._show_predator({**PRED, "val": None, "fetch": True, "ask": False})
+        started.wait(1.0)
+        page._show_predator({**PRED, "val": None, "fetch": True, "ask": False})
+        block.set()
+        wait_end = time.monotonic() + 1.0
+        while time.monotonic() < wait_end:
+            app.processEvents()
+            if not getattr(page, "_predator_busy", False):
+                break
+            time.sleep(0.01)
+        app.processEvents()
+        out["猎杀线并发重入：_predator_busy 单飞保护生效"] = len(single_calls) == 1
+    finally:
+        predator_line.card, predator_line.fetch = real_card, real_fetch
+        page.predator_card.set_card = real_set_card
+        page._predator_busy = False
+
+
+def maps_fetch_safety_checks(page, conn, out):
+    """地图轮换后台拉取契约：仅在 Qt 主线程调用 set_maps 且页面销毁后发信号不抛 RuntimeError。"""
+    import threading  # noqa: PLC0415
+    import shiboken6  # noqa: PLC0415
+    from PySide6.QtCore import QThread  # noqa: PLC0415
+
+    app = QApplication.instance()
+    main_thread = app.thread()
+    real_fetch = map_rotation.fetch
+    real_cached = map_rotation.cached
+    real_view = map_rotation.view
+    real_pred_fetch = predator_line.fetch
+    real_pred_card = predator_line.card
+    real_set_maps = page.maps_card.set_maps
+
+    set_maps_threads = []
+    set_maps_args = []
+    fetch_done = threading.Event()
+
+    def fake_fetch():
+        fetch_done.set()
+        return {"ok": False, "error": "地图接口超时"}
+
+    def spy_set_maps(maps, error=None):
+        set_maps_threads.append(QThread.currentThread())
+        set_maps_args.append((maps, error))
+        return real_set_maps(maps, error)
+
+    map_rotation.fetch = fake_fetch
+    map_rotation.cached = lambda: None
+    map_rotation.view = lambda _cached=None: {"ask": False, "modes": (), "schedule": None}
+    page.maps_card.set_maps = spy_set_maps
+    try:
+        page._maps_busy = False
+        page._rotate_refetch()
+        fetch_done.wait(1.5)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not set_maps_threads:
+            app.processEvents()
+            time.sleep(0.01)
+        app.processEvents()
+        out["地图轮换后台回传：set_maps 仅在 Qt 主线程调用"] = (
+            bool(set_maps_threads) and all(t == main_thread for t in set_maps_threads)
+        )
+        out["地图轮换后台回传：错误文案送达卡片"] = (
+            bool(set_maps_args) and set_maps_args[-1][1] == "地图接口超时"
+        )
+
+        # 销毁安全防护：OverviewPage 已销毁时工作线程收尾不抛出未捕获 RuntimeError
+        temp_page = qt_overview.OverviewPage(conn, defer=True)
+        shiboken6.delete(temp_page)
+        worker_errors = []
+
+        def run_maps_worker():
+            try:
+                temp_page._fetch_maps()
+            except Exception as exc:  # noqa: BLE001
+                worker_errors.append(("maps", exc))
+
+        predator_line.fetch = lambda: {"ok": False, "error": "网络断开"}
+        predator_line.card = lambda *_args: {**PRED, "val": None, "fetch": True, "ask": False}
+
+        def run_pred_worker():
+            try:
+                temp_page._fetch_predator()
+            except Exception as exc:  # noqa: BLE001
+                worker_errors.append(("predator", exc))
+
+        t1 = threading.Thread(target=run_maps_worker, daemon=True)
+        t2 = threading.Thread(target=run_pred_worker, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(1.5)
+        t2.join(1.5)
+        out["OverviewPage 销毁后：后台收尾不抛出 RuntimeError"] = worker_errors == []
+    finally:
+        map_rotation.fetch = real_fetch
+        map_rotation.cached = real_cached
+        map_rotation.view = real_view
+        predator_line.fetch = real_pred_fetch
+        predator_line.card = real_pred_card
+        page.maps_card.set_maps = real_set_maps
+        page._maps_busy = False
+
+
+def rp_chart_zero_height_checks(out):
+    """RpChart 防除零契约：h 为 0、None、缺失或含分界线载荷时稳定回落为空态零异常。"""
+    import sys  # noqa: PLC0415
+    from PySide6.QtCore import Qt  # noqa: PLC0415
+    from PySide6.QtGui import QPainter  # noqa: PLC0415
+
+    def render_chart(payload):
+        widget = qt_overview.RpChart()
+        widget.resize(240, 120)
+        widget.set_chart(payload)
+        caught = []
+        old_hook = sys.excepthook
+
+        def capture_hook(exc_type, exc_val, exc_tb):
+            caught.append(exc_val)
+
+        sys.excepthook = capture_hook
+        try:
+            pm = QPixmap(widget.size())
+            pm.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pm)
+            try:
+                widget.render(painter, QPoint(0, 0), widget.rect(), QWidget.RenderFlag(0))
+            except Exception as exc:  # noqa: BLE001
+                caught.append(exc)
+            finally:
+                painter.end()
+            return pm.toImage(), caught
+        finally:
+            sys.excepthook = old_hook
+            widget.deleteLater()
+
+    empty_img, empty_err = render_chart(None)
+    cases = {
+        "h=0 且含分界线": {"w": 100, "h": 0, "line": "0,0 50,10 100,20", "lines": [{"y": 5, "name": "钻石"}]},
+        "h=None 且含分界线": {"w": 100, "h": None, "line": "0,0 50,10", "lines": [{"y": 5, "name": "钻石"}]},
+        "缺失 h 键": {"w": 100, "line": "0,0 50,10", "lines": [{"y": 5, "name": "钻石"}]},
+        "w=0 且含分界线": {"w": 0, "h": 100, "line": "0,0 50,10", "lines": [{"y": 5, "name": "钻石"}]},
+    }
+    all_ok = not empty_err
+    for name, payload in cases.items():
+        img, errs = render_chart(payload)
+        ok = not errs and img == empty_img
+        out[f"RpChart 异常载荷({name})：回落空态零异常"] = ok
+        all_ok = all_ok and ok
+    return all_ok
+
+
 def main():
     QApplication.instance() or QApplication([])
     from fake_game import _TEMP
@@ -1763,6 +1991,9 @@ def main():
     radar_checks(page, checks)
     radar_big_checks(checks)
     predator_checks(page, conn, checks)
+    predator_fetch_safety_checks(page, checks)
+    maps_fetch_safety_checks(page, conn, checks)
+    rp_chart_zero_height_checks(checks)
     empty_checks(checks, _TEMP)
     layout_checks(conn, checks, _TEMP)
     maps_rotate_checks(checks)
