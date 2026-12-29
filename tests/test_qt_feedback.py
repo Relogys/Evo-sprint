@@ -516,9 +516,64 @@ def copy_checks(out):
     out[":53 数据回来收起来"] = page.loading.isHidden() is True
 
 
+def lifecycle_checks():
+    """后台刷新完成后 _Loader 正常释放，页面提前销毁不抛未捕获 RuntimeError。"""
+    import threading
+    import time
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    out = {}
+    with Fake() as fake:
+        page = F.FeedbackPage(data=fake.view())
+        destroyed = []
+        loader = page._bg_reload()
+        loader.destroyed.connect(lambda *_: destroyed.append(True))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not destroyed:
+            app.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            time.sleep(0.01)
+        out["_bg_reload 完成后 _Loader 收到 destroyed"] = bool(destroyed)
+        page.deleteLater()
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    # 页面在后台线程返回前销毁 不应向已销毁控件二次 emit 抛未捕获 RuntimeError
+    started = threading.Event()
+    release = threading.Event()
+    thread_errors = []
+    old_hook = threading.excepthook
+    threading.excepthook = lambda args: thread_errors.append(args.exc_value)
+    real_view = feedback.view
+    try:
+        def slow_view(force=False, warm=False):
+            started.set()
+            release.wait(1.0)
+            return {"ok": True, "posts": posts(), "voted": [], "mine": [], "reported": []}
+
+        feedback.view = slow_view
+        page2 = F.FeedbackPage(data={"ok": True, "posts": []})
+        page2._bg_reload()
+        out["后台线程已启动"] = started.wait(1.0)
+        page2.deleteLater()
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        release.set()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and any(t.name == "evo-feedback" and t.is_alive() for t in threading.enumerate()):
+            app.processEvents()
+            time.sleep(0.01)
+        app.processEvents()
+        out["页面销毁后后台线程无未捕获异常"] = thread_errors == []
+    finally:
+        feedback.view = real_view
+        threading.excepthook = old_hook
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("filter_checks", filter_checks),
           ("query_checks", query_checks), ("page_checks", page_checks),
-          ("log_flow_checks", log_flow_checks))  # ⚠ 第 148 轮：submit 带日志短码那条链
+          ("log_flow_checks", log_flow_checks), ("lifecycle_checks", lifecycle_checks))
 
 
 def copy_group():

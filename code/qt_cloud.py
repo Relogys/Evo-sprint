@@ -849,6 +849,14 @@ class BindDialog(_Themed, QDialog):
         self._poll.stop()
         return False
 
+    def closeEvent(self, event):
+        self.stop()
+        return super().closeEvent(event)
+
+    def reject(self):
+        self.stop()
+        return super().reject()
+
     def _on_tick(self):
         self._left = max(0, self._left - 1)
         self.wait.setText(countdown_label().format(clock=countdown_text(self._left)))  # 模块级函数，不是方法
@@ -884,15 +892,6 @@ class BindDialog(_Themed, QDialog):
             self.old_text_label.setText(old_text(result.get("old_count") or 0))
         return result
 
-
-def feed_check(card, got):
-    """`BindDialog.feed_check` 的真身（模块级那份，测试里不用建对话框就能喂）。"""
-    result = check_result(got)
-    card._view["old_count"] = result["old_count"]
-    if result["step"] is not None:
-        card.set_step(result["step"])
-    return result
-
     def apply_theme(self):
         colors = self.colors()
         self.title.setStyleSheet(f"color: {colors['text']}; font-size: 15px; font-weight: 600;")
@@ -901,9 +900,18 @@ def feed_check(card, got):
                 label.setStyleSheet(f"color: {colors['muted']}; font-size: 11px;")
             elif label.objectName() == "evoCloudStep":
                 label.setStyleSheet(f"color: {colors['muted']}; font-size: 12px;")
-        self.warn.setStyleSheet(f"color: #c8a05a; font-size: 11px;")
-        self.error.setStyleSheet(f"color: #d08a80; font-size: 11px;")
+        self.warn.setStyleSheet("color: #c8a05a; font-size: 11px;")
+        self.error.setStyleSheet("color: #d08a80; font-size: 11px;")
         return self
+
+
+def feed_check(card, got):
+    """`BindDialog.feed_check` 的真身（模块级那份，测试里不用建对话框就能喂）。"""
+    result = check_result(got)
+    card._view["old_count"] = result["old_count"]
+    if result["step"] is not None:
+        card.set_step(result["step"])
+    return result
 
 
 class UnbindDialog(_Themed, QDialog):

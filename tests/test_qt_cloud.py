@@ -353,8 +353,36 @@ def dialog_checks():
     return out
 
 
+def lifecycle_checks():
+    """BindDialog 关闭或 reject 立即停止轮询与倒计时，且 apply_theme 归位可执行。"""
+    out = {}
+    d_close = K.BindDialog(view=K.cloud_view(BOUND))
+    d_close.show()
+    d_close.start()
+    out["start 后两个定时器运行"] = d_close._tick.isActive() and d_close._poll.isActive()
+    d_close.close()
+    app.processEvents()
+    out["close 后 _tick 与 _poll 停止"] = (not d_close._tick.isActive()) and (not d_close._poll.isActive())
+
+    d_reject = K.BindDialog(view=K.cloud_view(BOUND))
+    d_reject.show()
+    d_reject.start()
+    d_reject.reject()
+    app.processEvents()
+    out["reject 后 _tick 与 _poll 停止"] = (not d_reject._tick.isActive()) and (not d_reject._poll.isActive())
+
+    out["BindDialog 定义了自身的 apply_theme"] = (
+        hasattr(K.BindDialog, "apply_theme") and "apply_theme" in K.BindDialog.__dict__
+    )
+    d_theme = K.BindDialog(view=K.cloud_view(BOUND))
+    d_theme.apply_theme()
+    out["BindDialog.apply_theme 生效"] = "font-size: 15px" in d_theme.title.styleSheet()
+    return out
+
+
 groups = (("view_checks", view_checks), ("step_checks", step_checks),
-          ("card_checks", card_checks), ("dialog_checks", dialog_checks))
+          ("card_checks", card_checks), ("dialog_checks", dialog_checks),
+          ("lifecycle_checks", lifecycle_checks))
 def main():
     good = total = 0
     for name, func in groups:

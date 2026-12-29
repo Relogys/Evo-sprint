@@ -236,6 +236,9 @@ class LoginDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.setInterval(int(POLL * 1000))
         self._timer.timeout.connect(self._on_poll)
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.timeout.connect(self._hand_over)
 
     def _build_view(self, col):
         """页面上那个浏览器。没装 PySide6-WebEngine 时退化成一句提示（第 45 轮的账写在文件头）。"""
@@ -308,12 +311,21 @@ class LoginDialog(QDialog):
 
     def _settle(self):
         """看到登录好了：再等一下让平台把剩下的 Cookie 写完（模板 169 那个 SETTLE）。"""
+        if self.state != STATE_OPEN:
+            return self
         self._timer.stop()
-        QTimer.singleShot(int(SETTLE * 1000), self._hand_over)
+        # 绑定宿主单次定时器防抖重启 避免多次 cookie 叠加调度
+        self._settle_timer.start(int(SETTLE * 1000))
         return self
 
     def _hand_over(self):
         """交给后台，清掉浏览器里那份，关窗口（模板 170–173）。"""
+        from shiboken6 import isValid
+
+        if not isValid(self) or self.state != STATE_OPEN:
+            return self
+        self._timer.stop()
+        self._settle_timer.stop()
         #: ⚠ 第 148 轮（PR #297 评审）：`post` 住在 `login_window.py:71`——原来写成
         #: `from qt_login import post` 从自己导入一个不存在的名字，走 POST 那一支
         #: （网页档、没给 saver）当场 ImportError
@@ -365,12 +377,15 @@ class LoginDialog(QDialog):
     def cancelled(self):
         """玩家自己关了：什么都不存（模板 10）。"""
         self._timer.stop()
+        self._settle_timer.stop()
         self._clear_cookies()
         self.state = STATE_IDLE
         self.asked_close.emit(self.state)
         return self
 
     def closeEvent(self, event):
+        self._timer.stop()
+        self._settle_timer.stop()
         if self.state == STATE_OPEN:
             self.cancelled()
         return super().closeEvent(event)
