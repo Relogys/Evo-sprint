@@ -830,6 +830,10 @@ class EditLane(_Themed, QFrame):
             self._pieces = [list(one) for one in (pieces or [])]
         if selected is not None:
             self._selected = selected
+        for old in getattr(self, "_caches", ()):
+            old.hide()
+            old.setParent(None)
+            old.deleteLater()
         self._caches = []
         for index, piece in enumerate(self._pieces):
             cut = Cut(self, index, piece, selected == index, False)
@@ -1206,6 +1210,7 @@ class ZoomBar(_Themed, QFrame):
         self.play.mousePressEvent = lambda event: self.asked_play.emit()
         self.track.mousePressEvent = lambda event: self._on_track(event)
         self.track.mouseMoveEvent = lambda event: self._on_track(event)
+        self.track.mouseReleaseEvent = lambda event: self._on_track_release(event)
         self.set_view(self._view, self._piece)
 
     def span_len(self):
@@ -1314,6 +1319,10 @@ class ZoomBar(_Themed, QFrame):
             self.asked_handle.emit(self._drag, pos)
         else:
             self.asked_handle.emit(self._drag, pos)
+
+    def _on_track_release(self, event):
+        self._drag = None
+        event.accept()
 
 
 # ---------- 列表那一行（模板 223–235 行）----------
@@ -1616,6 +1625,7 @@ class EditPanel(_Themed, QFrame):
         # 列表
         for row in self.rows:
             row.setParent(None)
+            row.deleteLater()
         self.rows = []
         for index, one in enumerate(self._pieces):
             row = PieceRow(self, index, one, len(self._pieces), self._selected == index, False)
@@ -1751,13 +1761,18 @@ class EditPanel(_Themed, QFrame):
         """试看这一段（模板 143 行那个按钮换文字）。"""
         if index is None:
             index = self._selected
+        if index is None or (self._pieces and not (0 <= int(index) < len(self._pieces))):
+            self._preview = None
+            self.zoom.play.setText(self.zoom.playing_text(False))
+            return None
+        index = int(index)
         if self._preview and self._preview.get("i") == index:
             self._preview = None
         else:
             self._preview = {"i": index, "single": single}
             # `preview.html:119`：single=true 只放这一段，false 从第 i 段起一段接一段放
-            self.say(CL.PREVIEW_SOLO_PLAY.format(int(index) + 1) if single
-                     else CL.PREVIEW_ALL_PLAY.format(int(index) + 1, len(self._pieces)))
+            self.say(CL.PREVIEW_SOLO_PLAY.format(index + 1) if single
+                     else CL.PREVIEW_ALL_PLAY.format(index + 1, len(self._pieces)))
         self.zoom.play.setText(self.zoom.playing_text(bool(self._preview and self._preview.get("single"))))
         return self._preview
 
@@ -1942,6 +1957,16 @@ class AutosaveForm(_Themed, QFrame):
         error = self.note_kind() == "error"
         self.note.setStyleSheet(f"color: {'#e05c5c' if error else (colors.get('good') or '#5cb87a')}; font-size: 10px;")
         return self
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.timer.stop()
+        self.fade.stop()
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        self.fade.stop()
+        super().closeEvent(event)
 
 
 def attach_rec_edit(page, view=None):

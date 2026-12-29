@@ -2191,6 +2191,11 @@ def open_url(url):
 _AVATAR_PIXMAPS = {}
 
 
+def clear_avatar_cache():
+    """清空头像 QPixmap 缓存，须在销毁 QApplication 之前于 GUI 线程调用。"""
+    _AVATAR_PIXMAPS.clear()
+
+
 def avatar_pixmap(avatar, size):
     """`panel/static/avatars/<login>.png` 缩成 size 的圆头像（缓存按 `(路径, size)`）。
 
