@@ -750,11 +750,52 @@ def paste_checks():
     return out
 
 
+def evidence_and_signal_checks():
+    """契约测试：_match_evidence 直接使用已有连接查询 evidence_path，
+    且多次 _refresh_profiles 后切换下拉仅触发一次 _profile_picked。"""
+    import storage  # noqa: PLC0415
+
+    out = {}
+    conn = storage.connect(_TMP / "cal_evidence.db")
+    try:
+        cur = conn.execute(
+            "INSERT INTO matches (ended_at, evidence_path) VALUES (?, ?)",
+            ("2026-12-29 12:00:00", "captures/live/cal-test.png"),
+        )
+        conn.commit()
+        match_id = cur.lastrowid
+
+        page = C.CalibrationPage(conn, defer=True)
+        out["_match_evidence 返回已有记录路径"] = page._match_evidence(match_id) == "captures/live/cal-test.png"
+        out["_match_evidence 无库连接返回 None"] = C.CalibrationPage(None, defer=True)._match_evidence(match_id) is None
+    finally:
+        conn.close()
+    out["_match_evidence 已关闭连接安全返回 None"] = page._match_evidence(match_id) is None
+
+    page2 = C.CalibrationPage(None, defer=True)
+    page2.profiles = [{"profile_id": "p1"}, {"profile_id": "p2"}]
+    for _ in range(3):
+        page2._refresh_profiles()
+    calls = []
+    orig_picked = page2._profile_picked
+
+    def counted_picked():
+        calls.append(1)
+        return orig_picked()
+
+    page2._profile_picked = counted_picked
+    page2.profiles_box.setCurrentIndex(1)
+    out["连续刷新 3 次后切换配置仅触发 1 次 _profile_picked"] = len(calls) == 1
+    out["选中配置后导出与删除按钮可用"] = page2.export_btn.isEnabled() and page2.delete_btn.isEnabled()
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("copy_checks", copy_checks),
           ("collect_checks", collect_checks),
           ("canvas_checks", canvas_checks), ("canvas_event_checks", canvas_event_checks), ("page_checks", page_checks),
           ("toolbar_checks", toolbar_checks), ("worker_checks", worker_checks),
-          ("save147_checks", save147_checks), ("paste_checks", paste_checks))
+          ("save147_checks", save147_checks), ("paste_checks", paste_checks),
+          ("evidence_and_signal_checks", evidence_and_signal_checks))
 def main():
     good = 0
     total = 0
