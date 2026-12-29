@@ -373,9 +373,52 @@ def spark_px_checks():
     return out
 
 
+def rowbar_and_count_checks():
+    """RowBar.set_key 不泄漏 evoLegendChip 容器，且 LegendCard.count 在两种模式下均返回正确行数。"""
+    from PySide6.QtWidgets import QFrame  # noqa: PLC0415
+
+    out = {}
+    bar = T.RowBar(buckets=BUCK, label="名次分布：", push_right="右侧说明")
+    for _ in range(3):
+        bar.set_key(BUCK[:2], "名次分布：", "右侧说明")
+        app.processEvents()
+    chips_in_layout = [
+        bar.layout().itemAt(i).widget()
+        for i in range(bar.layout().count())
+        if bar.layout().itemAt(i).widget() is not None
+        and bar.layout().itemAt(i).widget().objectName() == "evoLegendChip"
+    ]
+    chip_children = bar.findChildren(QFrame, "evoLegendChip")
+    out["RowBar 多次 set_key 后布局内 chip 数量无泄漏"] = len(chips_in_layout) == 2
+    out["RowBar 多次 set_key 后子控件 chip 数量无泄漏"] = len(chip_children) == 2
+    out["RowBar 刷新后 label 仍在首位"] = bar.layout().itemAt(0).widget() is bar.label
+    bar.set_key([], "名次分布：", "")
+    app.processEvents()
+    out["RowBar 清空 buckets 后无残留 chip"] = len(bar.findChildren(QFrame, "evoLegendChip")) == 0
+
+    card = T.LegendCard(legends=LEG, everyone=EVERY, buckets=BUCK, no_legend=7, peek=1)
+    try:
+        card_count = card.count()
+        card.set_mode("table")
+        table_count = card.count()
+        card.set_data([], everyone=EVERY, buckets=BUCK, no_legend=0, peek=1, mode="card")
+        empty_card_count = card.count()
+        card.set_mode("table")
+        empty_table_count = card.count()
+        out["LegendCard.count 卡片模式返回 peek_rows 行数"] = (
+            card_count == len(LEG) and empty_card_count == 0)
+        out["LegendCard.count 完整表格模式返回 full_rows 行数"] = (
+            table_count == len(LEG) and empty_table_count == 0)
+    except AttributeError:
+        out["LegendCard.count 卡片模式返回 peek_rows 行数"] = False
+        out["LegendCard.count 完整表格模式返回 full_rows 行数"] = False
+    return out
+
+
 groups = (("tablescroll_checks", tablescroll_checks), ("logic_checks", logic_checks),
           ("legend_checks", legend_checks),
-          ("combo_checks", combo_checks), ("mate_checks", mate_checks), ("spark_px_checks", spark_px_checks))
+          ("combo_checks", combo_checks), ("mate_checks", mate_checks), ("spark_px_checks", spark_px_checks),
+          ("rowbar_and_count_checks", rowbar_and_count_checks))
 def main():
     good = total = 0
     for name, func in groups:

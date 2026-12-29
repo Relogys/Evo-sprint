@@ -1073,6 +1073,39 @@ def tooltip_aria_checks(page, checks):
     return checks
 
 
+def spin_lifecycle_checks(page, checks):
+    """StatsPage 转圈定时器：隐藏/关闭时停表，且空帧列表不抛 IndexError。"""
+    page.show()
+    app.processEvents()
+    page.set_busy(True)
+    checks["StatsPage set_busy(True) 启动 _spin_timer"] = page._spin_timer.isActive()
+    page.hide()
+    app.processEvents()
+    checks["StatsPage hide 后停止 _spin_timer"] = not page._spin_timer.isActive()
+    page.show()
+    page.set_busy(True)
+    page.close()
+    app.processEvents()
+    checks["StatsPage close 后停止 _spin_timer"] = not page._spin_timer.isActive()
+
+    saved_spin = page._spin
+    try:
+        page._spin = []
+        ok_empty = True
+        try:
+            page.set_busy(True)
+            page._spin_tick()
+        except IndexError:
+            ok_empty = False
+        checks["StatsPage 空帧 set_busy(True)/_spin_tick 不抛 IndexError 且不启表"] = (
+            ok_empty and not page._spin_timer.isActive())
+    finally:
+        page._spin = saved_spin
+        page.set_busy(False)
+    page.show()
+    app.processEvents()
+
+
 def main():
     checks = {}
     db = _TEMP / "qt-stats-main.db"
@@ -1096,6 +1129,7 @@ def main():
     aria_checks(page, checks)
     cursor_checks(page, checks)
     tooltip_aria_checks(page, checks)
+    spin_lifecycle_checks(page, checks)
     px_checks(conn, checks)
     root = qt_stats.StatsRoot(conn, parent=None)
     root.resize(1180, 900)

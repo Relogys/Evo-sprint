@@ -443,7 +443,7 @@ class RowBar(_Themed2):
             text.setObjectName("evoLegendText")
             row.addWidget(text, 0)
             box.addWidget(chip, 0)
-            self.items.append({"dot": dot, "text": text, "css": css})
+            self.items.append({"chip": chip, "dot": dot, "text": text, "css": css})
         box.addStretch(1)
         self.push = QLabel(push_right or "")
         self.push.setObjectName("evoLegendPush")
@@ -455,11 +455,14 @@ class RowBar(_Themed2):
 
     def set_key(self, buckets=None, label=None, push_right=None):
         if buckets is not None:
-            for item in self.items:
-                item["dot"].setParent(None)
-                item["text"].setParent(None)
-            self.items = []
             box = self.layout()
+            for item in self.items:
+                chip = item.get("chip")
+                if chip is not None:
+                    box.removeWidget(chip)
+                    chip.setParent(None)
+                    chip.deleteLater()
+            self.items = []
             for item in legend_key(buckets):
                 css, name = item["css"], item["label"]   # `legend_key` 给的是 dict 列表；
                 # 直接 `for css, name in …` 拆的是 **dict 的键** → 每个小方块的字都成了「label」
@@ -476,8 +479,8 @@ class RowBar(_Themed2):
                 text = QLabel(name or "")
                 text.setObjectName("evoLegendText")
                 row.addWidget(text, 0)
-                box.insertWidget(len(self.items), chip, 0)
-                self.items.append({"dot": dot, "text": text, "css": css})
+                box.insertWidget(1 + len(self.items), chip, 0)
+                self.items.append({"chip": chip, "dot": dot, "text": text, "css": css})
         if label is not None:
             self.label.setText(label or "")
             self.label.setVisible(bool(label))
@@ -571,7 +574,7 @@ class LegendCard(_Themed2):
         return self.stack.currentIndex()
 
     def count(self):
-        return len(self.rows)
+        return len(self.full_rows) if self.mode() == 1 else len(self.peek_rows)
 
     def set_mode(self, mode):
         self.stack.setCurrentIndex(1 if mode == "table" else 0)
