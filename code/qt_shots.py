@@ -215,6 +215,7 @@ def collect(conn=None):
     """真的去数一遍（`/settings/shots` 那个路由的壳里版）。
 
     几万张截图时要好几秒 → 块先画等的那份，这个在 show 以后才跑。"""
+    owned = None
     try:
         import screenshots
 
@@ -223,11 +224,18 @@ def collect(conn=None):
         #: `g` 一 import 就找不到 → 整段被下面那个 `except` 吃掉、返回 `{"error": …}`，
         #: 于是设置页那一行永远是空说明（`tools/qt_flask.py` 量的就是这条）。
         #: 壳里连库照 `qt_notices_small.py:1251` 那三行：`account_store.active_db` + `storage.connect`
-        connection = conn if conn is not None else _shell_db()
+        if conn is None:
+            owned = _shell_db()
+            connection = owned
+        else:
+            connection = conn
         count, size, cleaned = screenshots.usage(connection)
         return shots_data(count, size, cleaned)
     except Exception as error:  # noqa: BLE001 —— 数不了就当没数（`counted()` 认得 `error`）
         return {"error": str(error)}
+    finally:
+        if owned is not None:
+            owned.close()
 
 
 def locked():

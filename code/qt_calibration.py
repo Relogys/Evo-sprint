@@ -1411,13 +1411,15 @@ class CalibrationPage(_Themed, QWidget):
         return self._guard_unsaved(lambda: self.set_image(path))
 
     def _match_evidence(self, match_id):
+        if self._conn is None:
+            return None
         try:
+            import sqlite3
             import storage
 
-            with storage.connect(self._conn) as conn:
-                row = storage.get_match(conn, match_id)
-            return (row or {}).get("evidence_path")
-        except Exception:  # noqa: BLE001
+            row = storage.get_match(self._conn, match_id)
+            return dict(row).get("evidence_path") if row is not None else None
+        except sqlite3.Error:
             return None
 
     def _refresh_profiles(self):
@@ -1429,7 +1431,6 @@ class CalibrationPage(_Themed, QWidget):
         for row in rows:
             self.profiles_box.addItem(str(row.get("profile_id") or ""), row.get("profile_id"))
         self.profiles_box.setEnabled(bool(rows))
-        self.profiles_box.currentIndexChanged.connect(lambda _index: self._profile_picked())
         self.profiles_box.blockSignals(False)
         for button in (self.export_btn, self.delete_btn):
             button.setEnabled(False)

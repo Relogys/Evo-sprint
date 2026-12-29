@@ -31,6 +31,7 @@
 CDK 那三个框、`send_logs` 弹窗、鸣谢那排头像（`tools/contributors.py` 下的 `static/avatars/`）。
 """
 
+from contextlib import ExitStack, closing, contextmanager
 import json
 from pathlib import Path
 
@@ -234,16 +235,16 @@ def _data_desc():
         import panel_common
         import storage
 
-        conn = storage.connect()
-        # ⚠ 用 `storage` 现成的那两个（可见那一列不叫 `visible`，自己写 SQL 当场
-        # `no such column: visible` → 整句说明空着）
-        total = int(storage.query_matches(conn, limit=1)[1])
-        review = int(storage.count_review(conn))
-        path = panel_common.db_path(conn)
-        size = panel_common.size_text(path.stat().st_size) if path.exists() else "0 KB"
+        with closing(storage.connect()) as conn:
+            # ⚠ 用 `storage` 现成的那两个（可见那一列不叫 `visible`，自己写 SQL 当场
+            # `no such column: visible` → 整句说明空着）
+            total = int(storage.query_matches(conn, limit=1)[1])
+            review = int(storage.count_review(conn))
+            path = panel_common.db_path(conn)
+            size = panel_common.size_text(path.stat().st_size) if path.exists() else "0 KB"
+            name = panel_common.db_name(conn)
     except Exception:  # noqa: BLE001
         return ""
-    name = panel_common.db_name(conn)
     return f"共 {total} 局" + (f"（{review} 局待确认）" if review else "") + f" · {name} · {size}"
 
 
@@ -860,7 +861,8 @@ def _dispatch_switch(key, on):
                 import game_accounts
                 import qt_shots
 
-                game_accounts.clear_identities(qt_shots._shell_db())
+                with closing(qt_shots._shell_db()) as conn:
+                    game_accounts.clear_identities(conn)
             except Exception:  # noqa: BLE001  库读不出来也不挡
                 pass
         return platform_account.enabled()
@@ -3994,9 +3996,9 @@ class SettingsPage(_Themed, QWidget):
         if not target:
             return None
         try:
-            conn = storage.connect()
-            with open(target, "w", encoding="utf-8-sig", newline="") as handle:
-                storage.write_csv(conn, handle)
+            with closing(storage.connect()) as conn:
+                with open(target, "w", encoding="utf-8-sig", newline="") as handle:
+                    storage.write_csv(conn, handle)
         except OSError as exc:  # noqa: BLE001
             return self._toast(f"导出失败：{exc}")
         return self._toast(f"导出了 {target}")
@@ -4530,7 +4532,9 @@ class SettingsPage(_Themed, QWidget):
                 finish("电脑没有可用的局域网地址，请检查网络连接。", True)
                 return
             buf = io.StringIO()
-            if not storage.write_csv(self._conn(), buf):
+            with self._open_conn() as conn:
+                wrote = storage.write_csv(conn, buf)
+            if not wrote:
                 finish("这台电脑还没有可传输的战绩。", True)
                 return
             payload = buf.getvalue().encode("utf-8-sig")
@@ -4567,14 +4571,14 @@ class SettingsPage(_Themed, QWidget):
 
         if screenshots.in_project():
             return self._toast("源码运行时不删截图（怕删掉测试集）。")
-        conn = self._conn()
-        block = self.shots_block()
-        button = getattr(block, "button", None) if block is not None else None
-        if button is not None:
-            import qt_clips
+        with self._open_conn() as conn:
+            block = self.shots_block()
+            button = getattr(block, "button", None) if block is not None else None
+            if button is not None:
+                import qt_clips
 
-            return qt_clips.press_busy(button, CLEAN_BUSY, lambda: self._clean_shots(conn))
-        return self._clean_shots(conn)
+                return qt_clips.press_busy(button, CLEAN_BUSY, lambda: self._clean_shots(conn))
+            return self._clean_shots(conn)
 
     def _clean_shots(self, conn):
         """真删那一截（`screenshots.clean_up` + 一句 flash）。"""
@@ -4601,61 +4605,63 @@ class SettingsPage(_Themed, QWidget):
         from panel_common import db_path
         from PySide6.QtWidgets import QMessageBox
 
-        conn = self._conn()
-        #: ⚠ 第 146 轮（PR #297 评审 #1）：写之前核归属——窗口的连接可能还是启动时开的
-        #: 主库（登录隔离库那一刻没接上窗口重建）。账户解析出来的库和连接实际开着的不是
-        #: 一个，先让窗口重连再拿连接；不然备份文件名按 B 算、内容和删除都落在 A 上。
-        #: ⚠ 第 149 轮（Relogys 第 12 轮复审）：核不了归属**不接着走**——这是清空全部
-        #: 那颗按钮，核不出要清哪个库就不清（原来 `except: pass` 拿着旧连接往下走，
-        #: fail-open：视图在 B、连接在 A，清掉的是 A）
-        scoped = True
-        try:
-            from account_store import active_db
+        with ExitStack() as stack:
+            #: ⚠ 第 146 轮（PR #297 评审 #1）：写之前核归属——窗口的连接可能还是启动时开的
+            #: 主库（登录隔离库那一刻没接上窗口重建）。账户解析出来的库和连接实际开着的不是
+            #: 一个，先让窗口重连再拿连接；不然备份文件名按 B 算、内容和删除都落在 A 上。
+            #: ⚠ 第 149 轮（Relogys 第 12 轮复审）：核不了归属**不接着走**——这是清空全部
+            #: 那颗按钮，核不出要清哪个库就不清（原来 `except: pass` 拿着旧连接往下走，
+            #: fail-open：视图在 B、连接在 A，清掉的是 A）
+            scoped = True
+            conn = None
+            try:
+                conn = stack.enter_context(self._open_conn())
+                from account_store import active_db
 
-            want = Path(active_db(storage.DB_PATH)).resolve()
-            got = Path(db_path(conn)).resolve()
-            if want != got:
-                hook = getattr(self.window(), "reconnect_db", None)
-                if callable(hook):
-                    hook()
-                    conn = self._conn()
-        except Exception:  # noqa: BLE001
-            scoped = False
-        if not scoped:
-            return self._toast("核不出要清空的是哪个库：关掉设置再开一次，再试。")
-        total = storage.query_matches(conn, limit=1)[1]
-        if not total:
-            return self._toast("没有可清空的战绩")
-        box = QMessageBox(self.window() if self.window() is not None else self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("清空全部数据")
-        #: ⚠ 第 118 轮：`:459-460` 那个 `onsubmit="return confirm(…)"` 是
-        #: 「确定清空全部 N 局战绩吗？\\n清空前会自动备份一份数据库。」——
-        #: 壳里自己编了「清空全部 N 局战绩？」+「清空前先把数据库备份一份；截图不删。」
-        #: （f-string 那个占位符正好把「确定清空全部」和后面的数字切开，所以模板那片对得上）
-        box.setText(f"确定清空全部 {total} 局战绩吗？" + CLEAR_CONFIRM_TAIL)
-        box.setInformativeText("清空前先把数据库备份一份；截图不删。")
-        box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
-        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
-        if box.exec() != QMessageBox.StandardButton.Ok:
-            return None
-        path = Path(db_path(conn))  # ⚠ 第 150 轮：问**正在清的那条连接**，不二次解析（隔离库备份名跟着走）
-        backup = path.with_name(f"{path.name}.bak-clear-{__import__('datetime').datetime.now():%Y%m%d-%H%M%S}")
-        #: ⚠ 第 153 轮：`settings.html:486` 那个 form 带 `data-busy="正在清空…"` —— busy 包在
-        #: 「清空所有战绩」那一行右边的按钮上（`_hide_taken` 收的是 clean_shots 那一行，
-        #: clear 这一行自己的按钮留着）
-        section = self.section("data")
-        row = section.rows.get("clear") if section is not None else None
-        button = getattr(row, "widget", None) if row is not None else None
-        if button is not None:
-            import qt_clips
+                want = Path(active_db(storage.DB_PATH)).resolve()
+                got = Path(db_path(conn)).resolve()
+                if want != got:
+                    hook = getattr(self.window(), "reconnect_db", None)
+                    if callable(hook):
+                        hook()
+                        conn = stack.enter_context(self._open_conn())
+            except Exception:  # noqa: BLE001
+                scoped = False
+            if not scoped or conn is None:
+                return self._toast("核不出要清空的是哪个库：关掉设置再开一次，再试。")
+            total = storage.query_matches(conn, limit=1)[1]
+            if not total:
+                return self._toast("没有可清空的战绩")
+            box = QMessageBox(self.window() if self.window() is not None else self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("清空全部数据")
+            #: ⚠ 第 118 轮：`:459-460` 那个 `onsubmit="return confirm(…)"` 是
+            #: 「确定清空全部 N 局战绩吗？\\n清空前会自动备份一份数据库。」——
+            #: 壳里自己编了「清空全部 N 局战绩？」+「清空前先把数据库备份一份；截图不删。」
+            #: （f-string 那个占位符正好把「确定清空全部」和后面的数字切开，所以模板那片对得上）
+            box.setText(f"确定清空全部 {total} 局战绩吗？" + CLEAR_CONFIRM_TAIL)
+            box.setInformativeText("清空前先把数据库备份一份；截图不删。")
+            box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            if box.exec() != QMessageBox.StandardButton.Ok:
+                return None
+            path = Path(db_path(conn))  # ⚠ 第 150 轮：问**正在清的那条连接**，不二次解析（隔离库备份名跟着走）
+            backup = path.with_name(f"{path.name}.bak-clear-{__import__('datetime').datetime.now():%Y%m%d-%H%M%S}")
+            #: ⚠ 第 153 轮：`settings.html:486` 那个 form 带 `data-busy="正在清空…"` —— busy 包在
+            #: 「清空所有战绩」那一行右边的按钮上（`_hide_taken` 收的是 clean_shots 那一行，
+            #: clear 这一行自己的按钮留着）
+            section = self.section("data")
+            row = section.rows.get("clear") if section is not None else None
+            button = getattr(row, "widget", None) if row is not None else None
+            if button is not None:
+                import qt_clips
 
-            qt_clips.press_busy(button, CLEAR_BUSY,
-                                lambda: (storage.backup_db(conn, backup), storage.delete_all_matches(conn)))
-        else:
-            storage.backup_db(conn, backup)
-            storage.delete_all_matches(conn)
-        return self._toast(f"已清空 {total} 局战绩。清空前的数据备份在 {backup}")
+                qt_clips.press_busy(button, CLEAR_BUSY,
+                                    lambda: (storage.backup_db(conn, backup), storage.delete_all_matches(conn)))
+            else:
+                storage.backup_db(conn, backup)
+                storage.delete_all_matches(conn)
+            return self._toast(f"已清空 {total} 局战绩。清空前的数据备份在 {backup}")
 
     def _press_calibration(self, _value=None):
         """识别区域校准（`settings.html:287` 那一行，右边一颗「打开校准中心」）。
@@ -4802,8 +4808,9 @@ class SettingsPage(_Themed, QWidget):
             return self._toast("试录已丢弃")
         return None
 
-    def _conn(self):
-        """连库（第 83 轮补）：窗口那一个优先，没有就自己开一个。
+    @contextmanager
+    def _open_conn(self):
+        """连库（第 83 轮补）：窗口那一个优先，没有就自己开一个并在离开时关闭。
 
         ⚠ 不写 `panel_common.db()` —— 那是 **Flask 那一档**（`current_app` 上下文里查库），
         壳里没有 request、没有 app context，第一句就 `RuntimeError: Working outside of
@@ -4812,11 +4819,16 @@ class SettingsPage(_Themed, QWidget):
         """
         conn = getattr(self.window(), "_conn", None)
         if conn is not None:
-            return conn
-        import sqlite3
+            yield conn
+            return
+        import storage
         from panel_common import db_path
 
-        return sqlite3.connect(str(db_path()))
+        conn = storage.connect(db_path())
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     def _toast(self, message):
         """一行小结果（网页那边是那一行按钮下面的说明文字）。"""
@@ -4928,11 +4940,8 @@ class SettingsPage(_Themed, QWidget):
         return block
 
     def _shots_conn(self):
-        """截图统计要连库（`_other_db_refs` 要问「这张图有没有被哪一局引用」）。
-        `SettingsPage` 的第一个参数是 parent 不是连接，所以自己开一个。"""
-        import storage
-
-        return storage.connect()
+        """优先复用窗口的连接，不存在时返回 None 交由 qt_shots.collect 统一开关临时连接。"""
+        return getattr(self.window(), "_conn", None)
 
     def apply_theme(self):
         block = self.shots_block()
