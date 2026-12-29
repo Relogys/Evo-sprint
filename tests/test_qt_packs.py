@@ -656,4 +656,5 @@ def main():
     return True
 
 
-raise SystemExit(0 if main() else 1)
+if __name__ == "__main__":
+    raise SystemExit(0 if main() else 1)
