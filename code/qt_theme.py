@@ -2545,6 +2545,12 @@ def nav_icon(name, theme, size=ICON_PX, pad=NAV_GAP):
     return icon
 
 
+def clear_caches():
+    """清空模块级 QPixmap/QIcon 缓存，须在销毁 QApplication 之前于 GUI 线程调用。"""
+    _LEGEND_PIXMAPS.clear()
+    _ICONS.clear()
+
+
 def _build_icon(name, theme, size, pad):
     from PySide6.QtGui import QIcon
 
