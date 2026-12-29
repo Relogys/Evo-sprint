@@ -10,10 +10,15 @@
 renderCell、弹幕的飘字层）第 44 轮连播放器一起搬的时候再补。
 """
 
+import os
 import pathlib
 import sys
 import time
+import types
+from unittest import mock
 import zlib
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "code"))
@@ -257,10 +262,217 @@ def dm_checks():
     return report()
 
 
+def lifecycle_and_guard_checks():
+    """观赛播放器与弹窗生命周期收口及流入口异常边界契约测试。"""
+    from PySide6.QtWidgets import QApplication
+
+    import panel_esports as PE
+    import qt_esports_watch as EW
+    import qt_recordings_watch as RW
+    import qt_watch_player as WP
+    import qt_watch_stream as WS
+
+    app = QApplication.instance() or QApplication([])
+    reset()
+
+    class _FakeSource:
+        def __init__(self):
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+
+    class _FakeMediaPlayer:
+        def __init__(self):
+            self.stopped = 0
+            self.sources = []
+
+        def stop(self):
+            self.stopped += 1
+
+        def setSource(self, url):
+            self.sources.append(url)
+
+        def setSourceDevice(self, dev):
+            self.sources.append(dev)
+
+    # 1. WatchPlayer.set_source 切源关闭旧源且 WatchPlayer.stop 单点收口
+    wp = WP.WatchPlayer(danmaku=False)
+    fake_mp = _FakeMediaPlayer()
+    wp._player = fake_mp
+    src1, src2 = _FakeSource(), _FakeSource()
+    wp.set_source(src1)
+    wp.set_source(src2)
+    ck("set_source 切源精确关闭旧流设备 1 次", src1.closed, 1)
+    ck("set_source 切源不误关新流设备", src2.closed, 0)
+    wp._timer.start(1000)
+    has_stop = callable(getattr(wp, "stop", None))
+    ck("WatchPlayer 提供 stop 方法", has_stop, True)
+    if has_stop:
+        wp.stop()
+        ck("WatchPlayer.stop 停止控制条定时器", wp._timer.isActive(), False)
+        ck("WatchPlayer.stop 停止底层播放器", fake_mp.stopped >= 1, True)
+        ck("WatchPlayer.stop 关闭当前流设备", src2.closed, 1)
+        wp.stop()
+        ck("WatchPlayer.stop 重复调用不重复关闭旧源", src2.closed, 1)
+    wp.close()
+
+    # 2. StageCell.set_player / StageBox.clear_cell / StageBox.set_layout 缩容收口
+    box = WP.StageBox()
+    box.set_layout(4, grid=True)
+    tracked = []
+    for cell in box.cells():
+        pl = WP.WatchPlayer(cell, danmaku=False)
+        mp = _FakeMediaPlayer()
+        pl._player = mp
+        src = _FakeSource()
+        pl.set_source(src)
+        pl._timer.start(1000)
+        cell.set_player(pl)
+        tracked.append((pl, mp, src))
+
+    # 替换第 0 格播放器应先停旧播放器
+    old_pl0, old_mp0, old_src0 = tracked[0]
+    new_pl0 = WP.WatchPlayer(box.cells()[0], danmaku=False)
+    new_mp0 = _FakeMediaPlayer()
+    new_pl0._player = new_mp0
+    new_src0 = _FakeSource()
+    new_pl0.set_source(new_src0)
+    new_pl0._timer.start(1000)
+    box.cells()[0].set_player(new_pl0)
+    ck("StageCell.set_player 替换前停旧定时器", old_pl0._timer.isActive(), False)
+    ck("StageCell.set_player 替换前关旧流设备", old_src0.closed, 1)
+
+    # clear_cell 清格停止播放器并关闭流设备
+    pl1, mp1, src1_c = tracked[1]
+    box.clear_cell(1)
+    ck("StageBox.clear_cell 清空单元格播放器", box.cells()[1].player(), None)
+    ck("StageBox.clear_cell 停止被清格定时器", pl1._timer.isActive(), False)
+    ck("StageBox.clear_cell 关闭被清格流设备", src1_c.closed, 1)
+
+    # set_layout(1) 从四分屏缩容停止并释放被裁掉的格子
+    box.focus_cell(0)
+    box.set_layout(1)
+    app.processEvents()
+    ck("StageBox.set_layout(1) 缩容后仅剩 1 格", box.count(), 1)
+    ck("缩容保留格流设备未误关", new_src0.closed, 0)
+    ck("缩容裁掉的第 2 格流设备已关闭", tracked[2][2].closed, 1)
+    ck("缩容裁掉的第 3 格流设备已关闭", tracked[3][2].closed, 1)
+    ck("缩容裁掉的第 2 格定时器已停止", tracked[2][0]._timer.isActive(), False)
+    ck("缩容裁掉的第 3 格定时器已停止", tracked[3][0]._timer.isActive(), False)
+    has_stop_all = callable(getattr(box, "stop_all", None))
+    ck("StageBox 提供 stop_all 方法", has_stop_all, True)
+    if has_stop_all:
+        box.stop_all()
+        ck("StageBox.stop_all 停止剩余格流设备", new_src0.closed, 1)
+        ck("StageBox.stop_all 停止剩余格定时器", new_pl0._timer.isActive(), False)
+    box.close()
+
+    # 3. QrLoginDialog 隐藏/关闭停表且 poll 返回 None 不崩溃
+    fake_login = types.SimpleNamespace(
+        start=lambda: {"key": "k1", "url": "https://example.test/qr"},
+        poll=lambda _k: None,
+        logout=lambda: None,
+    )
+    with mock.patch.dict(PE.LOGINS, {"bilibili": fake_login}, clear=False):
+        dlg_hide = EW.QrLoginDialog(None, "bilibili", "B站")
+        dlg_hide.show()
+        app.processEvents()
+        dlg_hide._key = "k1"
+        dlg_hide._timer.start(2000)
+        try:
+            polled = dlg_hide.poll()
+            poll_ok = polled == ""
+        except Exception:  # noqa: BLE001
+            poll_ok = False
+        ck("QrLoginDialog.poll 收到 None 优雅返回空串", poll_ok, True)
+        dlg_hide.hide()
+        app.processEvents()
+        ck("QrLoginDialog hide 后轮询定时器停止", dlg_hide._timer.isActive(), False)
+        dlg_hide.close()
+
+        dlg_close = EW.QrLoginDialog(None, "bilibili", "B站")
+        dlg_close.show()
+        app.processEvents()
+        dlg_close._key = "k1"
+        dlg_close._timer.start(2000)
+        dlg_close.close()
+        ck("QrLoginDialog close 后轮询定时器停止", dlg_close._timer.isActive(), False)
+        app.processEvents()
+
+    # 4. EsportsWatchPage event=None 防护及 hide/close 生命周期收口
+    try:
+        page = EW.EsportsWatchPage(data={"event": None})
+        event_none_ok = page.title.text() == ""
+    except Exception:  # noqa: BLE001
+        page = None
+        event_none_ok = False
+    ck("EsportsWatchPage(data={'event': None}) 正常构造不抛 AttributeError", event_none_ok, True)
+    if page is not None:
+        page.show()
+        app.processEvents()
+        ep_pl = WP.WatchPlayer(page.stage.cells()[0], danmaku=False)
+        ep_pl._player = _FakeMediaPlayer()
+        ep_src = _FakeSource()
+        ep_pl.set_source(ep_src)
+        ep_pl._timer.start(1000)
+        page.stage.cells()[0].set_player(ep_pl)
+        page._timer.start(2000)
+        page.hide()
+        app.processEvents()
+        ck("EsportsWatchPage hide 后状态轮询定时器停止", page._timer.isActive(), False)
+        ck("EsportsWatchPage hide 后舞台播放器定时器停止", ep_pl._timer.isActive(), False)
+        ck("EsportsWatchPage hide 后舞台流设备关闭", ep_src.closed, 1)
+        page.close()
+
+    # 5. RecWatchPage hide/close 停播并递增 _wf_req 作废在途波形回调
+    rec = RW.RecWatchPage(data={"item": {"title": "demo", "duration": 10}, "video": None})
+    rec.show()
+    app.processEvents()
+    rec_mp = _FakeMediaPlayer()
+    rec.player._player = rec_mp
+    rec_src = _FakeSource()
+    rec.player.set_source(rec_src)
+    rec.player._timer.start(1000)
+    wf_before = rec._wf_req
+    rec.hide()
+    app.processEvents()
+    ck("RecWatchPage hide 后播放器定时器停止", rec.player._timer.isActive(), False)
+    ck("RecWatchPage hide 后底层播放器停止", rec_mp.stopped >= 1, True)
+    ck("RecWatchPage hide 后流设备关闭", rec_src.closed, 1)
+    ck("RecWatchPage hide 后递增 _wf_req 作废在途波形", rec._wf_req > wf_before, True)
+    wf_mid = rec._wf_req
+    rec.close()
+    app.processEvents()
+    ck("RecWatchPage close 后再次递增 _wf_req", rec._wf_req > wf_mid, True)
+
+    # 6. open_stream 未知/缺失平台通过 on_event 降级返回 None 不抛 KeyError
+    events_unknown = []
+    with mock.patch.object(PE, "_player", return_value={"id": "u1", "platform": "no_such_platform", "room": "1"}):
+        try:
+            got_unknown = WS.open_stream("u1", on_event=events_unknown.append)
+            unknown_ok = got_unknown is None and len(events_unknown) == 1
+        except KeyError:
+            unknown_ok = False
+    ck("open_stream 未知平台通知 on_event 并返回 None", unknown_ok, True)
+
+    events_missing = []
+    with mock.patch.object(PE, "_player", return_value={"id": "u2", "room": "2"}):
+        try:
+            got_missing = WS.open_stream("u2", on_event=events_missing.append)
+            missing_ok = got_missing is None and len(events_missing) == 1
+        except KeyError:
+            missing_ok = False
+    ck("open_stream 缺失 platform 通知 on_event 并返回 None", missing_ok, True)
+
+    return report()
+
+
 def main():
     good = 0
     total = 0
-    for name, func in (("pinyin_checks", pinyin_checks), ("state_checks", state_checks), ("dm_checks", dm_checks)):
+    for name, func in (("pinyin_checks", pinyin_checks), ("state_checks", state_checks),
+                       ("dm_checks", dm_checks), ("lifecycle_and_guard_checks", lifecycle_and_guard_checks)):
         print(f"[{name}]")
         func()  # ck 那两个是模块级累计数，跑完一组直接读，不从字符串里抠
         print(f"  {_good} 条里过了 {_good} 条" if _good == _total else f"  ❌ {_good} / {_total}")

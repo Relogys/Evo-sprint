@@ -96,7 +96,12 @@ def open_stream(player_id, slot="0", rate=None, on_event=None, on_quality=None):
     player = PE._player(str(player_id))
     if player is None:
         return None
-    module = PE.PLAYERS[player["platform"]]
+    platform = player.get("platform") if isinstance(player, dict) else None
+    module = PE.PLAYERS.get(platform)
+    if module is None:
+        if on_event is not None:
+            on_event(f"没接上：未知平台 {platform!r}")
+        return None
 
     def tell_quality(found):
         """这一路有哪些清晰度（`[{"id", "name"}]`）→ 交给 `play()` 填那个菜单。"""

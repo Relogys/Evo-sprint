@@ -468,6 +468,7 @@ class QrLoginDialog(QDialog):
         self._key = ""
         self.setObjectName("evoQrLogin")
         self.setWindowTitle(f"{self._name}{LOGIN_TITLE}")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setModal(False)          # ⚠ 非模态（同上：不卡住逐颗按那一轮）
         self.setFixedWidth(320)
         box = QVBoxLayout(self)
@@ -568,6 +569,8 @@ class QrLoginDialog(QDialog):
             found = module.poll(self._key)
         except Exception:  # noqa: BLE001  问一次没问成就下一轮再问（网页那边 catch 里也是 setTimeout）
             return ""
+        if not isinstance(found, dict):
+            return ""
         state = found.get("state")
         if state == "ok":
             self._timer.stop()
@@ -588,6 +591,14 @@ class QrLoginDialog(QDialog):
 
     def key(self):
         return self._key
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._timer.stop()
+        super().closeEvent(event)
 
     def apply_theme(self):
         from qt_theme import colors as _colors
@@ -919,6 +930,35 @@ class EsportsWatchPage(_Themed, QWidget):
         self._timer.setInterval(STATUS_MS)
         self._timer.timeout.connect(self._poll)
 
+    def _close_login_dialog(self):
+        dialog = getattr(self, "_login_dialog", None)
+        self._login_dialog = None
+        if dialog is not None:
+            try:
+                from shiboken6 import isValid
+
+                if isValid(dialog):
+                    dialog.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _stop_runtime(self):
+        timer = getattr(self, "_timer", None)
+        if timer is not None:
+            timer.stop()
+        stage = getattr(self, "stage", None)
+        if stage is not None:
+            stage.stop_all()
+        self._close_login_dialog()
+
+    def hideEvent(self, event):
+        self._stop_runtime()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._stop_runtime()
+        super().closeEvent(event)
+
     # ---------- 顶上那一行 ----------
     def _head(self, noun):
         out = QVBoxLayout()
@@ -936,7 +976,7 @@ class EsportsWatchPage(_Themed, QWidget):
         self.back.setAccessibleName("回电竞")
         self.back.clicked.connect(self.asked_back.emit)
         top.addWidget(self.back, 0)
-        self.title = QLabel(self._data.get("event", {}).get("name") or "")
+        self.title = QLabel((self._data.get("event") or {}).get("name") or "")
         self.title.setObjectName("evoWatchTitle")
         top.addWidget(self.title, 1)
         self.mark = QLabel("")
@@ -1077,6 +1117,7 @@ class EsportsWatchPage(_Themed, QWidget):
 
         if platform not in (panel_esports.LOGINS or {}):
             return self._ask_login()
+        self._close_login_dialog()
         dialog = QrLoginDialog(self, platform, name or platform)
         dialog.asked_refresh.connect(lambda: self._login_refresh(dialog))
         dialog.asked_logout.connect(lambda: self._login_logout(platform))
@@ -1096,9 +1137,7 @@ class EsportsWatchPage(_Themed, QWidget):
 
         module = (panel_esports.LOGINS.get(platform)) or {}
         module.logout()
-        dialog = getattr(self, "_login_dialog", None)
-        if dialog is not None:
-            dialog.close()
+        self._close_login_dialog()
         got = dict(self._data)
         got["accounts"] = {**(got.get("accounts") or {}), platform: {"logged_in": False, "name": ""}}
         self.set_data(got)

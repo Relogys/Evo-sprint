@@ -535,14 +535,18 @@ class StageCell(_T2, QFrame):
     def set_player(self, player):
         """这一格里那个播放器（看直播那一页塞）：塞进去就占满 `screen`。"""
         old = getattr(self, "_player", None)
-        if old is not None:
+        if old is not None and old is not player:
+            stop = getattr(old, "stop", None)
+            if callable(stop):
+                stop()
             self._row.removeWidget(old)
             old.setParent(None)
             old.deleteLater()
         if player is None:
             self._player = None
             return None
-        self._row.addWidget(player)
+        if old is not player:
+            self._row.addWidget(player)
         self._player = player
         return player
 
@@ -674,12 +678,20 @@ class StageBox(_T2, QFrame):
                 one.asked_clear.connect(self.clear_cell)
                 self._cells.append(one)
         elif count < len(self._cells):
+            old_cells = list(self._cells)
             self._recent = [cell for cell in self._recent if cell in self._cells]
             got = settle_cells(self._cells, count, self._recent)
             kept = [self._cells[i] for i in got["keep"]]
             self._focus = 0 if kept and self._cells[self._focus] in kept else 0
             self._cells = got["cells"]
             self._recent = got.get("recent", self._recent)
+            kept_ids = {id(cell) for cell in self._cells}
+            for cell in old_cells:
+                if id(cell) not in kept_ids:
+                    cell.set_player(None)
+                    self.grid.removeWidget(cell)
+                    cell.setParent(None)
+                    cell.deleteLater()
         self._grid = count == 4 and grid
         for index, cell in enumerate(self._cells):
             cell.index = index
@@ -701,6 +713,17 @@ class StageBox(_T2, QFrame):
         if cell is not None:
             cell.id = None
             cell.key = None
+            cell.set_player(None)
+        return self
+
+    def stop_all(self):
+        """停止所有分屏格里的播放器，供页面隐藏与关闭收口复用。"""
+        for cell in self._cells:
+            player = cell.player()
+            if player is not None:
+                stop = getattr(player, "stop", None)
+                if callable(stop):
+                    stop()
         return self
 
     def apply_theme(self):
@@ -748,6 +771,7 @@ class WatchPlayer(_T2, QFrame):
         # 文件头那句「QtMultimedia 的 QVideoWidget 自带 FFmpeg，FLV 和 TS 都能放」
         # 写在注释里，`code/qt_watch.py` 里 `QVideoWidget(` 一次都没出现（第 96 轮）
         self._player = None
+        self._source = None
         self._paused = True
         self._muted = False
         self._mute_all = False  # 玩家点的那个静音（模板 615 saved("evo-watch-muted")），和这一格现在的状态分开记
@@ -852,6 +876,29 @@ class WatchPlayer(_T2, QFrame):
         """`build_player()` 建的那个 `QMediaPlayer`；没装 QtMultimedia 是 None。"""
         return self._player
 
+    @staticmethod
+    def _close_source(source):
+        close = getattr(source, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def stop(self):
+        """单点收口：停控制条定时器、停播并清空源、关闭旧流设备。"""
+        timer = getattr(self, "_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._paused = True
+        bar = getattr(self, "bar", None)
+        if bar is not None:
+            bar.show_play(True)
+        if hasattr(self, "_watch_id"):
+            self._watch_id = None
+        self.set_source(None)
+        return self
+
     def set_source(self, source):
         """喂一个播放源：`QUrl`（本地文件、网址）、`QIODevice`
         （`qt_watch_stream.StreamDevice`，看直播那一格本机中转的字节）、`None`（清掉）。
@@ -861,13 +908,22 @@ class WatchPlayer(_T2, QFrame):
         """
         from PySide6.QtCore import QIODevice, QUrl  # noqa: PLC0415
 
+        prev = getattr(self, "_source", None)
         player = self._player
+        # 先解绑再关闭前序流设备 避免 FFmpeg 线程与新流竞争
+        if prev is not None and prev is not source:
+            if player is not None:
+                player.stop()
+                player.setSource(QUrl())
+            self._source = None
+            self._close_source(prev)
         if player is None:
             self._source = source
             return self
         if source is None:
-            player.stop()
-            player.setSource(QUrl())
+            if prev is None:
+                player.stop()
+                player.setSource(QUrl())
         elif isinstance(source, QIODevice):
             # ⚠ **`setSourceDevice()`** 不是 `setDevice()`：PySide6 6.12 的
             # `QMediaPlayer` 上只有 `setSource` / `setSourceDevice` / `source` / `sourceDevice`

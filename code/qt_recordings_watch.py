@@ -715,6 +715,22 @@ class RecWatchPage(_Themed, QWidget):
         root.addLayout(body, 1)
         self._set_right(0)
 
+    def _stop_runtime(self):
+        self._wf_req = getattr(self, "_wf_req", 0) + 1
+        player = getattr(self, "player", None)
+        if player is not None:
+            stop = getattr(player, "stop", None)
+            if callable(stop):
+                stop()
+
+    def hideEvent(self, event):
+        self._stop_runtime()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._stop_runtime()
+        super().closeEvent(event)
+
     # ---------- 底下那一排动作（`:134-158`）----------
     def _actions(self, parent, item):
         """「在资源管理器中显示」+ 删除。删除那颗只发信号（确认框在页面那侧）。
