@@ -24,13 +24,58 @@ Qt 壳一样都不用：窗口 0.6 秒就画得出来，没有「网页还没画
 
 import logging
 import os
+import sys
 import threading
 
 log = logging.getLogger("evo")
 
 #: 现在的窗口那几样（都在窗口那个线程里建，读的时候加锁）
-_state = {"app": None, "window": None, "thread": None, "conn": None, "on_closed": None, "error": None}
+_state = {
+    "app": None,
+    "window": None,
+    "thread": None,
+    "conn": None,
+    "owns_conn": False,
+    "visible": False,
+    "on_closed": None,
+    "error": None,
+}
 _lock = threading.RLock()
+
+
+def _clear_image_caches():
+    """在销毁 QApplication 前于 GUI 线程清空模块级图像缓存，避免跨实例析构踩内存。"""
+    theme_mod = sys.modules.get("qt_theme")
+    if theme_mod is not None and hasattr(theme_mod, "clear_caches"):
+        theme_mod.clear_caches()
+    settings_mod = sys.modules.get("qt_settings")
+    if settings_mod is not None and hasattr(settings_mod, "clear_avatar_cache"):
+        settings_mod.clear_avatar_cache()
+
+
+def _close_conn_quiet(conn):
+    """在释放锁后安全关闭壳层归属的数据库连接。"""
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def set_visible(window, visible):
+    """由窗口 GUI 线程同步纯 Python 可见态，避免非 GUI 线程直接调用 QWidget.isVisible。"""
+    with _lock:
+        if _state.get("window") is window:
+            _state["visible"] = bool(visible)
+
+
+def _is_window_visible_locked():
+    """调用方须已持有 _lock，仅读取纯 Python 状态判断窗口是否可见。"""
+    window = _state.get("window")
+    if window is None:
+        return False
+    return bool(_state.get("visible") or getattr(window, "_shell_visible", False))
 
 
 def open_db():
@@ -61,6 +106,7 @@ def remember_conn(conn):
     """`EvoWindow.reconnect_db()` 换完连接，把托盘那侧拿着的那份（`_state["conn"]`）也换掉。"""
     with _lock:
         _state["conn"] = conn
+        _state["owns_conn"] = conn is not None
 
 
 def build_window(url=None, conn=None, on_closed=None, theme=None, db_path=None):
@@ -83,14 +129,21 @@ def build_window(url=None, conn=None, on_closed=None, theme=None, db_path=None):
     import qt_cursor
 
     qt_cursor.install(app)
+    owns_conn = conn is None
+    db_conn = open_db() if owns_conn else conn
     # ⚠ `db_path` 要一路传下去：`cloud_sync` 那几个函数（绑定、问绑没绑上、解绑、
     # 「绑定前那几局要不要传」）都按库文件路径找设置，`sqlite3.Connection` 身上没有这个名字
-    window = qt_app.EvoWindow(conn if conn is not None else open_db(), panel_base=url,
-                              db_path=db_path or db_file())
-    window.apply_theme(theme or qt_theme.load_theme(default=qt_theme.DEFAULT_THEME))
-    window.on_closed = on_closed
+    try:
+        window = qt_app.EvoWindow(db_conn, panel_base=url, db_path=db_path or db_file())
+        window.apply_theme(theme or qt_theme.load_theme(default=qt_theme.DEFAULT_THEME))
+        window.on_closed = on_closed
+    except Exception:
+        _clear_image_caches()
+        if owns_conn:
+            _close_conn_quiet(db_conn)
+        raise
     with _lock:
-        _state.update(app=app, window=window)
+        _state.update(app=app, window=window, conn=db_conn, owns_conn=owns_conn, visible=False)
     return app, window
 
 
@@ -120,15 +173,20 @@ def run_window(url=None, conn=None, on_closed=None, focus=True):
         import traceback
         import webbrowser
 
+        owned_conn = None
         with _lock:
             _state["error"] = traceback.format_exc()
+            if _state.get("owns_conn"):
+                owned_conn = _state.get("conn")
+            _state.update(window=None, app=None, conn=None, owns_conn=False, visible=False,
+                          thread=None, on_closed=None)
+        _clear_image_caches()
+        _close_conn_quiet(owned_conn)
         if url:
             try:
                 webbrowser.open(url)
             except Exception:  # noqa: BLE001
                 pass
-            with _lock:
-                _state.update(window=None, app=None, conn=None, thread=None, on_closed=None)
             return None
         raise
     #: 启动中进来的请求合并过（`open_window` 记的最新 on_closed 优先）
@@ -137,6 +195,9 @@ def run_window(url=None, conn=None, on_closed=None, focus=True):
     if latest is not None:
         window.on_closed = latest
     window.show()
+    with _lock:
+        if _state.get("window") is window:
+            _state["visible"] = True
     watcher.start()
     try:
         return app.exec()
@@ -144,14 +205,24 @@ def run_window(url=None, conn=None, on_closed=None, focus=True):
         watcher.stop()
         import shiboken6
 
+        owned_conn = None
         with _lock:
             if _state.get("window") is window:
-                _state.update(window=None, app=None, conn=None, thread=None, on_closed=None)
+                if _state.get("owns_conn"):
+                    owned_conn = _state.get("conn")
+                _state.update(window=None, app=None, conn=None, owns_conn=False, visible=False,
+                              thread=None, on_closed=None)
         window.deleteLater()
         app.processEvents()  # deleteLater 要等事件循环再转一圈
-        shiboken6.delete(window) if shiboken6.isValid(window) else None
+        if shiboken6.isValid(window):
+            try:
+                shiboken6.delete(window)
+            except TypeError:
+                pass
+        _clear_image_caches()
         if app is QApplication.instance():
             shiboken6.delete(app)
+        _close_conn_quiet(owned_conn)
 
 
 def open_window(url=None, conn=None, on_closed=None):
@@ -161,9 +232,14 @@ def open_window(url=None, conn=None, on_closed=None):
     """
     with _lock:
         window = _state.get("window")
-        if window is not None and window.isVisible():
-            window.focus_requested.emit()
-            return window
+        if window is not None and _is_window_visible_locked():
+            try:
+                window.focus_requested.emit()
+            except RuntimeError:
+                _state["window"] = None
+                _state["visible"] = False
+            else:
+                return window
         thread = _state.get("thread")
         if thread is not None and thread.is_alive():
             #: ⚠ 第 148 轮（PR #297 评审）：启动中的请求合并——窗口线程还没把窗建出来
@@ -188,8 +264,7 @@ def window_error():
 
 def is_open():
     with _lock:
-        window = _state.get("window")
-    return window is not None and window.isVisible()
+        return _is_window_visible_locked()
 
 
 def wait(timeout=8.0):
@@ -199,9 +274,8 @@ def wait(timeout=8.0):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         with _lock:
-            window = _state.get("window")
-        if window is not None and window.isVisible():
-            return window
+            if _is_window_visible_locked():
+                return _state.get("window")
         time.sleep(0.02)
     return None
 
@@ -210,20 +284,30 @@ def focus_window():
     """调到最前面（同进程，不用 AllowSetForegroundWindow）。信号排队到窗口那个线程执行。"""
     with _lock:
         window = _state.get("window")
-    if window is not None:
-        window.focus_requested.emit()
+        if window is None:
+            return False
+        try:
+            window.focus_requested.emit()
+        except RuntimeError:
+            _state["window"] = None
+            _state["visible"] = False
+            return False
         return True
-    return False
 
 
 def close_window():
     """关窗口（托盘要退出了）。返回有没有关。"""
     with _lock:
         window = _state.get("window")
-    if window is not None:
-        window.close_requested.emit()
+        if window is None:
+            return False
+        try:
+            window.close_requested.emit()
+        except RuntimeError:
+            _state["window"] = None
+            _state["visible"] = False
+            return False
         return True
-    return False
 
 
 def main():
