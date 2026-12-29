@@ -168,6 +168,58 @@ def accounts_checks(out, db_path):
         len(two) == 2 and two_id == 2 and list(two_names) == ["路人甲"])
     out["分账号以后按 names + account_id 筛：只剩这一个账号的局"] = (
         qt_model.run(conn, qt_model.Query(names=two_names, account_id=two_id))[1] == 1)
+    conn.close()
+
+    mixed_path = db_path.parent / "mixed_empty.db"
+    mixed_conn = storage.connect(str(mixed_path))
+    try:
+        mixed_conn.execute("INSERT INTO game_accounts (account_id, created_at) VALUES (?, ?)", (1, "2026-12-01"))
+        mixed_conn.execute(
+            "INSERT INTO account_identities (platform, identity_key, account_id, persona_hint, linked_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("steam", "steam-empty-a", 1, "空号A", "2026-12-01 10:00:00"),
+        )
+        mixed_conn.execute("INSERT INTO game_accounts (account_id, created_at) VALUES (?, ?)", (2, "2026-12-02"))
+        mixed_conn.execute("INSERT INTO player_names (name_key, account_id, confirmed) VALUES (?, ?, 1)", ("活跃B", 2))
+        mixed_conn.execute(
+            "INSERT INTO matches (ended_at, player_name, account_id, legend, map, mode, placement, kills, damage) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("2026-12-20 18:00:00", "活跃B", 2, "Wraith", "Storm Point", "pubs", 2, 4, 1500),
+        )
+        mixed_conn.commit()
+        try:
+            mixed_accs, mixed_id, mixed_names = qt_model.accounts_view(mixed_conn, db_name="mixed_empty.db")
+            mixed_ok = len(mixed_accs) == 2 and mixed_id == 2 and list(mixed_names) == ["活跃B"]
+        except TypeError:
+            mixed_ok = False
+        out["多账号含无对局账号：不抛 TypeError 且选中最近有对局账号"] = mixed_ok
+    finally:
+        mixed_conn.close()
+
+    all_empty_path = db_path.parent / "all_empty.db"
+    empty_conn = storage.connect(str(all_empty_path))
+    try:
+        empty_conn.execute("INSERT INTO game_accounts (account_id, created_at) VALUES (?, ?)", (1, "2026-12-01"))
+        empty_conn.execute(
+            "INSERT INTO account_identities (platform, identity_key, account_id, persona_hint, linked_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("steam", "steam-empty-1", 1, "空号一", "2026-12-01 10:00:00"),
+        )
+        empty_conn.execute("INSERT INTO game_accounts (account_id, created_at) VALUES (?, ?)", (2, "2026-12-02"))
+        empty_conn.execute(
+            "INSERT INTO account_identities (platform, identity_key, account_id, persona_hint, linked_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("ea", "ea-empty-2", 2, "空号二", "2026-12-02 10:00:00"),
+        )
+        empty_conn.commit()
+        try:
+            empty_accs, empty_id, _empty_names = qt_model.accounts_view(empty_conn, db_name="all_empty.db")
+            all_empty_ok = len(empty_accs) == 2 and empty_id == empty_accs[0]["id"]
+        except TypeError:
+            all_empty_ok = False
+        out["多账号全部无对局：不抛 TypeError 且稳定选中首个账号"] = all_empty_ok
+    finally:
+        empty_conn.close()
 
 
 def page_ui_checks(out):

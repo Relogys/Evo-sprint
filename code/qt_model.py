@@ -714,7 +714,7 @@ def accounts_view(conn, db_name=None):
     choice = panel_account.default_view_for(db_name)
     if choice == "all":
         return everyone, None, None
-    newest = max(accounts, key=lambda a: a.get("last") or 0)["id"]
+    newest = max(accounts, key=lambda a: str(a.get("last") or ""))["id"]
     target = choice if any(a["id"] == choice for a in accounts) else newest
     current = next(a for a in everyone if a["id"] == target)
     return everyone, target, current.get("raw")
