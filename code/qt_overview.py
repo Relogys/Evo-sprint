@@ -456,12 +456,22 @@ class RpChart(_Themed, QWidget):
         w, h = float(self.width()), float(self.height())
         colors = self.colors()
         chart = self._chart or {}
-        # 没有图时（None / 空字典）下面两点凑不齐，走空状态；除法和下标都等这一点过了再说
+        # 统一校验宽高分母为正数 缺失或零值直接回落空态
+        try:
+            chart_w = float(chart.get("w"))
+            chart_h = float(chart.get("h"))
+        except (TypeError, ValueError):
+            chart_w = 0.0
+            chart_h = 0.0
+        if not (chart_w > 0 and chart_h > 0):
+            self._empty(painter, w, h, colors)
+            painter.end()
+            return
         points = []
         for pair in str(chart.get("line") or "").split():
             x, _, y = pair.partition(",")
-            if y and chart.get("w"):
-                points.append(QPointF(float(x) * w / float(chart["w"]), float(y) * h / float(chart["h"])))
+            if y:
+                points.append(QPointF(float(x) * w / chart_w, float(y) * h / chart_h))
         if len(points) < 2:
             self._empty(painter, w, h, colors)
             painter.end()
@@ -475,7 +485,7 @@ class RpChart(_Themed, QWidget):
         # 分界线（p3 那个蓝、1.5 像素、5 5 虚线）和线上的段位名
         font = qt_theme.font_px(11)
         for line in chart.get("lines") or ():
-            y = float(line["y"]) * h / float(chart["h"])
+            y = float(line["y"]) * h / chart_h
             pen = QPen(QColor(colors["p3_bg"]))
             pen.setWidthF(1.5)
             pen.setStyle(Qt.PenStyle.DashLine)
@@ -3592,6 +3602,8 @@ class OverviewPage(_Themed, QWidget):
     review_clicked = Signal()  # "有 N 局待确认"横幅 → 战绩页只看待确认
     sched_clicked = Signal()  # 地图卡的"48 小时时间表"点开了（壳里自己弹对话框，这个信号给外面看）
     stats_clicked = Signal()  # 六维图的"详细 →" → 数据页
+    _maps_fetched = Signal(object, object)
+    _predator_fetched = Signal(object, object)
 
     def __init__(self, conn, parent=None, defer=True, panel_base=None):
         QWidget.__init__(self, parent)
@@ -3795,6 +3807,10 @@ class OverviewPage(_Themed, QWidget):
         self.predator_card.predator_answered.connect(self.answer_predator)
         self.predator_card.setVisible(False)
         self._predator_inputs = (None, None)
+        self._maps_busy = False
+        self._predator_busy = False
+        self._maps_fetched.connect(self._on_maps_fetched)
+        self._predator_fetched.connect(self._on_predator_fetched)
         self._maps = None  # map_rotation.card() 的最后一次结果，时间表要用里面的 schedule
         self._sched = None  # 开着的时间表对话框（tick 里喂"现在"）
         self._share = None  # summary() 给的 share 那一坨（player + options），右上角那个按钮的开关
@@ -4367,25 +4383,41 @@ class OverviewPage(_Themed, QWidget):
         cached = map_rotation.cached()
         self.maps_card.set_maps(map_rotation.view(cached) if cached
                                 else {"ask": False, "modes": (), "schedule": None})
-        threading.Thread(target=self._fetch_maps, daemon=True, name="evo-maps").start()
+        self._start_maps_fetch()
+
+    def _start_maps_fetch(self):
+        if getattr(self, "_maps_busy", False):
+            return
+        self._maps_busy = True
+        try:
+            threading.Thread(target=self._fetch_maps, daemon=True, name="evo-maps").start()
+        except Exception:
+            self._maps_busy = False
+            raise
 
     def _fetch_maps(self):
-        """下载地图轮换，好了换掉整张卡（网页那边是 POST /maps/refresh 回一段 HTML）。"""
+        """下载地图轮换，好了经信号回主线程换掉整张卡（网页那边是 POST /maps/refresh 回一段 HTML）。"""
         self._maps_busy = True
         try:
             result = map_rotation.fetch()
-            self.maps_card.set_maps(map_rotation.view(map_rotation.cached()),
-                                    None if result["ok"] else result["error"])
+            maps = map_rotation.view(map_rotation.cached())
+            error = None if result["ok"] else result["error"]
+            try:
+                self._maps_fetched.emit(maps, error)
+            except RuntimeError:
+                pass
         finally:
             self._maps_busy = False
+
+    def _on_maps_fetched(self, maps, error):
+        self._maps = maps
+        self.maps_card.set_maps(maps, error)
 
     def _rotate_refetch(self):
         """第 135 轮：格子里的倒计时走到头、挪了下一张上去（`MapSlot.tick` 那条路）——
         网页 `:476` `due = true`，收尾会再 POST 一次刷新拿真的；壳里同样再下一趟。
         `_maps_busy` 那道闸是防两格同 tick 各发一发、以及上一趟还没落地又来一发。"""
-        if getattr(self, "_maps_busy", False):
-            return
-        threading.Thread(target=self._fetch_maps, daemon=True, name="evo-maps").start()
+        self._start_maps_fetch()
 
     def _show_maps(self):
         """当前地图：没问过就只显示一句"要不要联网"；问过就直接用缓存画，过期了后台再下一次。"""
@@ -4403,7 +4435,7 @@ class OverviewPage(_Themed, QWidget):
         self._maps = maps  # 时间表要用里面的 schedule
         # 网页是 maps.fetch 为真才 POST /maps/refresh（没有缓存、或者过了点）
         if maps.get("fetch"):
-            threading.Thread(target=self._fetch_maps, daemon=True, name="evo-maps").start()
+            self._start_maps_fetch()
 
     def _show_promo(self):
         """右列赞助位（网页 card_promo 是模板里直接调 promo_pick("card")，壳里自己挑）：
@@ -4499,23 +4531,46 @@ class OverviewPage(_Themed, QWidget):
         card = predator_line.card(*self._predator_inputs)
         self.predator_card.set_card(card or {})
         self.predator_card.setVisible(True)
-        threading.Thread(target=self._fetch_predator, daemon=True, name="evo-predator").start()
+        self._start_predator_fetch()
+
+    def _start_predator_fetch(self):
+        if getattr(self, "_predator_busy", False):
+            return
+        self._predator_busy = True
+        try:
+            threading.Thread(target=self._fetch_predator, daemon=True, name="evo-predator").start()
+        except Exception:
+            self._predator_busy = False
+            raise
 
     def _fetch_predator(self):
-        """下载猎杀线，好了换掉整张卡（网页那边是 POST /predator/refresh 回一段 HTML）。
+        """下载猎杀线，好了经信号回主线程换掉整张卡（网页那边是 POST /predator/refresh 回一段 HTML）。
         下载以后还要重算一遍卡片：「离猎杀线还差多少分」是拿新分数减你的段位分算的。"""
-        result = predator_line.fetch()
-        card = predator_line.card(*self._predator_inputs)
-        self._show_predator(card, None if result["ok"] else result["error"])
+        self._predator_busy = True
+        try:
+            inputs = self._predator_inputs
+            result = predator_line.fetch()
+            card = predator_line.card(*inputs)
+            error = None if result["ok"] else result["error"]
+            try:
+                self._predator_fetched.emit(card, error)
+            except RuntimeError:
+                pass
+        finally:
+            self._predator_busy = False
 
-    def _show_predator(self, card, error=None):
+    def _on_predator_fetched(self, card, error):
+        # 后台回传禁止再次触发拉取 防止失败态递归重入
+        self._show_predator(card, error, allow_fetch=False)
+
+    def _show_predator(self, card, error=None, allow_fetch=True):
         """三态：None（点过"不用了"、或者段位不到钻石）整张卡不画、{"ask": True} 只问一句、其余画三格。"""
         self.predator_card.setVisible(card is not None)
         if card is None:
             return
         self.predator_card.set_card(card, error)
-        if card.get("fetch") and not card.get("ask"):
-            threading.Thread(target=self._fetch_predator, daemon=True, name="evo-predator").start()
+        if allow_fetch and card.get("fetch") and not card.get("ask"):
+            self._start_predator_fetch()
 
     def _radar_fetched(self, _result=None):
         """全体玩家的汇总下载好了：换掉六维图那一格（网页是拿 `radar_fragment` 那 2 行换整张卡片，
