@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "code"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from fake_game import _TEMP, report  # noqa: E402  它设临时目录和平台，要赶在项目代码之前
 
@@ -374,10 +375,12 @@ def thumb_checks(app, page, out):
         target.write_bytes(png)
         return target
 
-    def pump(seconds=10):
+    def pump(seconds=10, until=None):
         deadline = time.time() + seconds
         while time.time() < deadline:
             app.processEvents()
+            if until is not None and until():
+                return
             time.sleep(0.02)
 
     recorder.make_thumbnail = fake_make
@@ -407,8 +410,7 @@ def thumb_checks(app, page, out):
         page._delegate.clear_thumbs()
         page._delegate._ask = None
         page.reload()
-        pump()  # 线程一张一张截
-        pump()  # 主线程一直 processEvents 才收得到那些 got
+        pump(until=lambda: page._delegate._ask is None and len(page._delegate._thumbs) >= len(rows))
         out["reload 之后把缺 .jpg 的那些交给后台，一张一张截（一批最多 12 张）"] = (
             len({name for name, _ in made}) >= len(rows))
         out["截的是事件中间那一秒（thumbnail_time，不是 0）"] = any(at > 0 for _, at in made)
@@ -442,7 +444,7 @@ def thumb_checks(app, page, out):
         recorder.make_thumbnail = bad_make
         drop_jpgs()
         page.reload()
-        pump()
+        pump(until=lambda: page._delegate._ask is None)
         out["一张都没截着的时候 _ask 自己清掉（done 信号，原来只赋值不清）"] = page._delegate._ask is None
         out["（全失败那一批也走了一遍）"] = len(made) >= len(rows)
 
@@ -451,7 +453,7 @@ def thumb_checks(app, page, out):
         recorder.make_thumbnail = fake_make
         drop_jpgs()
         page.reload()
-        pump()
+        pump(until=lambda: page._delegate._ask is None and len(made) >= len(rows))
         out["清掉以后下一批还起得来（原来整场起不来）"] = (
             len(made) >= len(rows) and page._delegate._ask is None)
 

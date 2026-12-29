@@ -189,5 +189,5 @@ def main():
 
 
 if __name__ == "__main__":
-    # ⚠ `0 if … else 1`：`main()` 返回 True，直接 `sys.exit(True)` 就是退出码 1
-    sys.exit(0 if main() else 1)
+    result = main()
+    sys.exit(SKIP if not isinstance(result, bool) and result == SKIP else (0 if result is True else 1))
