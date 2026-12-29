@@ -1111,7 +1111,10 @@ class RecWatchPage(_Themed, QWidget):
         except Exception:  # noqa: BLE001
             got = None
         if isinstance(got, dict) and got.get("ok") and req == self._wf_req:
-            self._wf_got.emit(got)
+            try:
+                self._wf_got.emit(got)
+            except RuntimeError:
+                pass
 
     def _seek(self, seconds):
         player = self.player
