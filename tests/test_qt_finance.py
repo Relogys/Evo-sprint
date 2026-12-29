@@ -344,9 +344,29 @@ def hover_checks():
     return out
 
 
+def lifecycle_checks():
+    """WaterCanvas 仅在可见时运行 80ms 定时器，隐藏或关闭后立即停止。"""
+    out = {}
+    wc = F.WaterCanvas(level=0.5, width=180, height=34)
+    out["未显示时定时器不启动"] = not wc._timer.isActive()
+    wc.show()
+    app.processEvents()
+    out["show 后定时器启动"] = wc._timer.isActive()
+    wc.hide()
+    app.processEvents()
+    out["hide 后定时器停止"] = not wc._timer.isActive()
+    wc.show()
+    app.processEvents()
+    out["再次 show 后定时器恢复"] = wc._timer.isActive()
+    wc.close()
+    app.processEvents()
+    out["close 后定时器停止"] = not wc._timer.isActive()
+    return out
+
+
 groups = (("money_checks", money_checks), ("state_checks", state_checks),
           ("card_checks", card_checks), ("dialog_checks", dialog_checks), ("px_checks", px_checks),
-          ("hover_checks", hover_checks))
+          ("hover_checks", hover_checks), ("lifecycle_checks", lifecycle_checks))
 def main():
     good = total = 0
     for name, func in groups:

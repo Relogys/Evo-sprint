@@ -1342,33 +1342,46 @@ class FeedbackPage(_Themed, QWidget):
             else:
                 # 已经是错误态了（连不上 / 格式不对）：原样填上，别盖成「正在拿反馈」
                 self.set_data(got)
-            QTimer.singleShot(0, self._bg_reload)  # 剩下三条都要再问一次
+            QTimer.singleShot(0, self, self._bg_reload)  # 剩下三条都要再问一次
+
+    def _on_bg_loaded(self, got):
+        from shiboken6 import isValid
+
+        loader = self.sender() or self._loader
+        if self._loader is loader:
+            self._loader = None
+        self.set_data(got)
+        if loader is not None and isValid(loader):
+            loader.deleteLater()
 
     def _bg_reload(self):
         """网络那一趟丢后台线程；回来 `set_data` 换新的。
 
         `self._loader` 记着在跑的那一个，已经在跑就不再起第二个（连点两次不会问两遍）。
-        `deleteLater` 要回主线程调，所以走 `QTimer.singleShot(0)`。
+        通过主线程队列槽统一更新界面并 `deleteLater`，页面销毁时静默退出不二次发信号。
         """
+        from shiboken6 import isValid
+
         if self._loading:
             return  # 上一趟还没回来
         self._loading = True
         self.loading.setVisible(True)  # `feedback.html:53` 那句「正在读取反馈…」
         loader = _Loader(self)
         self._loader = loader
-        loader.done.connect(self.set_data)
-        loader.done.connect(lambda *_: QTimer.singleShot(0, loader.deleteLater))
+        loader.done.connect(self._on_bg_loaded, Qt.ConnectionType.QueuedConnection)
 
         def run():
             try:
-                loader.done.emit(feedback.view())
-            except Exception as e:  # noqa: BLE001  后台线程里炸了就写一句话，别把进程带走
-                loader.done.emit({"ok": False, "error": str(e), "offline": False})
+                got = feedback.view()
+            except Exception as e:  # noqa: BLE001  后台线程里炸了就写一句话 别把进程带走
+                got = {"ok": False, "error": str(e), "offline": False}
+            try:
+                if isValid(self) and isValid(loader):
+                    loader.done.emit(got)
+            except RuntimeError:
+                pass
             finally:
-                self._loading = False  # 普通属性不是 QObject property：_Loader 的 C++ 那半
-                # 会被 deleteLater 删掉，之后再读 loader.property(...) 会报
-                # "libshiboken: Internal C++ object already deleted"（第 61 轮踩的）。
-                # 写普通属性从后台线程也安全，GIL 管着。
+                self._loading = False  # 普通属性不是 QObject property _Loader 删除后仍安全
 
         threading.Thread(target=run, daemon=True, name="evo-feedback").start()
         return loader

@@ -291,14 +291,61 @@ def shell_checks():
     return report()
 
 
+def lifecycle_checks():
+    """取消或关闭登录弹窗后停止延迟交接定时器且不再保存凭据。"""
+    import time
+
+    reset()
+    cfg = L.login_config(login_window.PLATFORMS, "douyu")
+    saved = []
+    old_settle = L.SETTLE
+    L.SETTLE = 0.05
+    try:
+        box = L.LoginDialog(cfg, "http://127.0.0.1:5123/s", "tok", saver=lambda text: (saved.append(text), True)[1])
+        box.state = L.STATE_OPEN
+        box._on_cookie(FakeCookie("dy_did", "1"))
+        box._on_cookie(FakeCookie("dy_auth", "T"))
+        box._on_cookie(FakeCookie("acf_auth", "A"))
+        box.cancelled()
+        settle_timer = getattr(box, "_settle_timer", None)
+        ck("取消后延迟定时器存在且未激活", settle_timer is not None and not settle_timer.isActive(), True)
+        deadline = time.monotonic() + 0.15
+        while time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        ck("取消后不再调用 saver", saved, [])
+        # 关闭窗口也必须停表且不保存
+        box2 = L.LoginDialog(cfg, "http://127.0.0.1:5123/s", "tok", saver=lambda text: (saved.append(text), True)[1])
+        box2.state = L.STATE_OPEN
+        box2.show()
+        box2._on_cookie(FakeCookie("dy_auth", "T"))
+        box2.close()
+        settle_timer2 = getattr(box2, "_settle_timer", None)
+        ck("close 后延迟定时器未激活", settle_timer2 is not None and not settle_timer2.isActive(), True)
+        deadline = time.monotonic() + 0.15
+        while time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        ck("close 后不再调用 saver", saved, [])
+        # 取消后直接调用 _hand_over 也不保存
+        box._hand_over()
+        ck("非 OPEN 状态调用 _hand_over 不保存", saved, [])
+    finally:
+        L.SETTLE = old_settle
+    return report()
+
+
 def main():
+    ok = True
     for name, func in (("logic_checks", logic_checks), ("dialog_checks", dialog_checks),
-                       ("open_login_checks", open_login_checks), ("shell_checks", shell_checks)):
+                       ("open_login_checks", open_login_checks), ("shell_checks", shell_checks),
+                       ("lifecycle_checks", lifecycle_checks)):
         print(f"[{name}]")
         func()
         print(f"  {report()}")
+        ok = ok and (_good == _total)
     print(f"{_good} / {_total} 通过")
-    return _good == _total
+    return ok
 
 
 if __name__ == "__main__":
