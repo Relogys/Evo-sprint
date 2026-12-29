@@ -1276,6 +1276,127 @@ def menu_key_checks():
     return out
 
 
+def lifecycle_checks():
+    """旧主播卡片销毁与延迟 singleShot 关闭防崩契约。"""
+    import shiboken6  # noqa: PLC0415
+    from PySide6.QtCore import QCoreApplication, QEvent  # noqa: PLC0415
+
+    out = {}
+    page = E.EsportsPage(data=fake_data(), defer=True, now=NOW)
+    page.resize(1200, 800)
+    page.show()
+    app.processEvents()
+    old_cards = list(page.st_cards.values())
+    page.sync_follow()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    out["sync_follow 后旧卡片全部失效"] = (
+        bool(old_cards) and all(not shiboken6.isValid(card) for card in old_cards))
+    out["sync_follow 后新卡片全部有效"] = (
+        len(page.st_cards) == len(old_cards)
+        and all(shiboken6.isValid(card) for card in page.st_cards.values()))
+    page.close()
+    page.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+
+    caught = []
+    prev_hook = sys.excepthook
+
+    def _capture(exc_type, exc_value, exc_tb):
+        caught.append((exc_type, exc_value))
+
+    sys.excepthook = _capture
+    try:
+        page2 = E.EsportsPage(data=fake_data(), defer=True, now=NOW)
+        page2.resize(1200, 800)
+        page2.show()
+        app.processEvents()
+        page2.resize(900, 700)
+        page2.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+    finally:
+        sys.excepthook = prev_hook
+    out["resize 后立即销毁不抛 RuntimeError"] = (
+        not shiboken6.isValid(page2)
+        and not any(issubclass(exc_type, RuntimeError) for exc_type, _ in caught))
+    return out
+
+
+def timer_and_dialog_checks():
+    """轮询定时器去重、隐藏关闭停表与关注弹窗主题刷新契约。"""
+    out = {}
+    page = E.EsportsPage(data=fake_data(), defer=True, now=NOW)
+    page.resize(1200, 800)
+    page.show()
+    app.processEvents()
+
+    real_ask = E.LIVE_ASK
+    real_live = E.live_statuses
+    E.LIVE_ASK = True
+    E.live_statuses = lambda _data: {"events": {}, "streamers": {}}
+    try:
+        page._ask_live()
+        first_timer = getattr(page, "_live_timer", None)
+        page._ask_live()
+        second_timer = getattr(page, "_live_timer", None)
+        out["连续 _ask_live 不遗留运行中的旧定时器"] = (
+            first_timer is not None and second_timer is not None
+            and (first_timer is second_timer or not first_timer.isActive())
+            and second_timer.isActive())
+
+        page._pick_hint_t.start()
+        page._msg_timer.start()
+        page.hide()
+        app.processEvents()
+        out["hide 后全部相关定时器停止"] = (
+            not second_timer.isActive()
+            and not page._pick_hint_t.isActive()
+            and not page._msg_timer.isActive())
+
+        page.show()
+        app.processEvents()
+        page._ask_live()
+        active_timer = getattr(page, "_live_timer", None)
+        page._pick_hint_t.start()
+        page._msg_timer.start()
+        dlg = E.FollowNotifyDialog(page, "Oshinja")
+        page._follow_dialog = dlg
+        dlg.show()
+        app.processEvents()
+        page.close()
+        app.processEvents()
+        out["close 后停表并复位 pending 且关闭弹窗"] = (
+            active_timer is not None and not active_timer.isActive()
+            and not page._pick_hint_t.isActive()
+            and not page._msg_timer.isActive()
+            and getattr(page, "_live_pending", None) is False
+            and not dlg.isVisible())
+    finally:
+        E.LIVE_ASK = real_ask
+        E.live_statuses = real_live
+        for attr in ("_live_timer", "_pick_hint_t", "_msg_timer"):
+            timer = getattr(page, attr, None)
+            if timer is not None:
+                timer.stop()
+        page.deleteLater()
+        app.processEvents()
+
+    dialog = E.FollowNotifyDialog(None, "Oshinja")
+    try:
+        applied = dialog.apply_theme()
+        out["FollowNotifyDialog.apply_theme 正常生效"] = (
+            applied is dialog and "color:" in dialog.desc.styleSheet())
+    except AttributeError:
+        out["FollowNotifyDialog.apply_theme 正常生效"] = False
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()
+    return out
+
+
 def main():
     """六组全过 → True（`run_all.run_one()` 是 `import_module(m).main()`，`None` 当跳过）。"""
     groups = (("logic_checks", logic_checks), ("collect_checks", collect_checks),
@@ -1283,7 +1404,8 @@ def main():
               ("streamer_checks", streamer_checks), ("watch_checks", watch_checks),
               ("data_attr_checks", data_attr_checks), ("tool_checks", tool_checks),
               ("pick_checks", pick_checks), ("fold_checks", fold_checks),
-              ("px_checks", px_checks), ("menu_key_checks", menu_key_checks))
+              ("px_checks", px_checks), ("menu_key_checks", menu_key_checks),
+              ("lifecycle_checks", lifecycle_checks), ("timer_and_dialog_checks", timer_and_dialog_checks))
     good = total = 0
     for name, func in groups:
         print(f"[{name}]")
