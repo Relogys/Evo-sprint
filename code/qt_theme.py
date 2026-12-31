@@ -644,8 +644,8 @@ QPushButton#evoFbVote { background: $inset; border: 1px solid $border; border-ra
    那个名字也有规则**」→ 走 QSS 不撞（agent-4 第 124 轮那条保险）。 */
 QPushButton#evoNavGeneral, QPushButton#evoNavSounds, QPushButton#evoNavRecog, QPushButton#evoNavVideo, QPushButton#evoNavData, QPushButton#evoNavStats, QPushButton#evoNavEsports, QPushButton#evoNavUpdate { min-height: 36px; padding: 0 12px; border-radius: 6px; border: 0;
           background: transparent; color: $muted; font-size: 14px; text-align: left; }
-QPushButton#evoNavGeneral, QPushButton#evoNavSounds, QPushButton#evoNavRecog, QPushButton#evoNavVideo, QPushButton#evoNavData, QPushButton#evoNavStats, QPushButton#evoNavEsports, QPushButton#evoNavUpdate:hover { background: $side_hover_bg; color: $text; }
-QPushButton#evoNavGeneral, QPushButton#evoNavSounds, QPushButton#evoNavRecog, QPushButton#evoNavVideo, QPushButton#evoNavData, QPushButton#evoNavStats, QPushButton#evoNavEsports, QPushButton#evoNavUpdate:checked { background: $card; color: $text; font-weight: 500; }
+QPushButton#evoNavGeneral:hover, QPushButton#evoNavSounds:hover, QPushButton#evoNavRecog:hover, QPushButton#evoNavVideo:hover, QPushButton#evoNavData:hover, QPushButton#evoNavStats:hover, QPushButton#evoNavEsports:hover, QPushButton#evoNavUpdate:hover { background: $side_hover_bg; color: $text; }
+QPushButton#evoNavGeneral:checked, QPushButton#evoNavSounds:checked, QPushButton#evoNavRecog:checked, QPushButton#evoNavVideo:checked, QPushButton#evoNavData:checked, QPushButton#evoNavStats:checked, QPushButton#evoNavEsports:checked, QPushButton#evoNavUpdate:checked { background: $card; color: $text; font-weight: 500; }
 
 /* 设置页 2026-12-18 第 26 轮 */
 QWidget#evoSettingsSection { background: transparent; }
@@ -957,9 +957,9 @@ QLabel#evoRecPieceAct { color: $muted; font-size: 11px; }
 QLabel#evoRecTool { color: $text; font-size: 11px; background: $card; border-radius: 4px; padding: 3px 8px; }
 QLabel#evoRecStatus { color: $muted; font-size: 10px; }
 QLabel#evoRecError { color: #e05c5c; font-size: 10px; }
-#: ⚠ 第 509 轮：evoRecEmpty 原来混在录像页 10/11px 小字堆里，后写把 :519 那条
-#: 13px 压成 11px——空态那句话在网页是 .empty-card 正文大小（13px muted）。
-#: 字号交还 :519，这里只留颜色。
+/* ⚠ 第 509 轮：evoRecEmpty 原来混在录像页 10/11px 小字堆里，后写把 :519 那条
+   13px 压成 11px——空态那句话在网页是 .empty-card 正文大小（13px muted）。
+   字号交还 :519，这里只留颜色。 */
 QLabel#evoRecEmpty { color: $muted; }
 QLabel#evoAutosaveNote[kind="ok"] { color: #5cb87a; font-size: 10px; }
 QLabel#evoAutosaveNote[kind="error"] { color: #e05c5c; font-size: 10px; }
@@ -2266,6 +2266,7 @@ def apply(app, theme=DEFAULT_THEME):
     """
     from PySide6.QtWidgets import QStyleFactory
 
+    unfollow_system(app)
     if "windows11" in QStyleFactory.keys():
         app.setStyle("windows11")
     app.setPalette(palette(theme))
@@ -2667,7 +2668,7 @@ def holly_pixmap(color, size=24):
 
     网页是 CSS 画的：两片 12×6 的 `--good` 色椭圆叶（±30° 转）+ 两颗 2px `--accent` 果点。
     壳里拿 QPainter 画同一份。"""
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QRectF, Qt
     from PySide6.QtGui import QColor, QPainter, QPixmap, QTransform
 
     size = int(size)
@@ -2676,18 +2677,19 @@ def holly_pixmap(color, size=24):
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    scale = size * 2 / 24.0
+    scale = size / 24.0
     leaf = QColor(color)
     for angle, x0 in ((30.0, 0.0), (-30.0, 12.0)):
+        p.save()
         p.setTransform(QTransform().translate(x0 * scale, 4 * scale).rotate(angle), True)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(leaf)
-        p.drawRoundedRect(0, 0, 12 * scale, 6 * scale, 6 * scale, 0.72 * scale)
-        p.resetTransform()
+        p.drawRoundedRect(QRectF(0, 0, 12 * scale, 6 * scale), 6 * scale, 0.72 * scale)
+        p.restore()
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(QColor(color))
-    p.drawEllipse(8 * scale, 6 * scale, 4 * scale, 4 * scale)
-    p.drawEllipse(13 * scale, 7 * scale, 4 * scale, 4 * scale)
+    p.drawEllipse(QRectF(8 * scale, 6 * scale, 4 * scale, 4 * scale))
+    p.drawEllipse(QRectF(13 * scale, 7 * scale, 4 * scale, 4 * scale))
     p.end()
     return pix
 
@@ -2706,7 +2708,7 @@ def spark_pixmap(color, size=10):
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    s = size * 2
+    s = float(size)
     pts = [(0.50, 0.00), (0.63, 0.37), (1.00, 0.50), (0.63, 0.63),
            (0.50, 1.00), (0.37, 0.63), (0.00, 0.50), (0.37, 0.37)]
     poly = QPolygonF([QPointF(x * s, y * s) for x, y in pts])
@@ -2720,7 +2722,7 @@ def spark_pixmap(color, size=10):
 def light_pixmap(color, size=6):
     """`style_base.css:215-217` 那颗灯泡（`.side-holiday-lights span`：6×8、圆角 2/50%、
     高光 + 外发光）。壳里拿 QPainter 画：圆角矩形 + 顶部高光点 + 一圈光晕。"""
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QRectF, Qt
     from PySide6.QtGui import QColor, QPainter, QPixmap
 
     size = int(size)
@@ -2738,16 +2740,16 @@ def light_pixmap(color, size=6):
         glow.setAlpha(alpha)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(glow)
-        p.drawRoundedRect((pad - radius) * 2, (pad - radius) * 2,
-                          (w + radius * 2) * 2, (h + radius * 2) * 2,
-                          w * 2, (w / 2) * 2)
+        p.drawRoundedRect(QRectF(pad - radius, pad - radius,
+                                 w + radius * 2, h + radius * 2),
+                          w, w / 2.0)
     # 灯泡本体
     p.setBrush(col)
-    p.drawRoundedRect(pad * 2, pad * 2, w * 2, h * 2, 2 * 2, (w / 2) * 2)
+    p.drawRoundedRect(QRectF(pad, pad, w, h), 2.0, w / 2.0)
     # 高光（radial-gradient at 42% 30%）
     hi = QColor(255, 255, 255, 200)
     p.setBrush(hi)
-    p.drawEllipse(int((pad + w * 0.42) * 2 - 1 * 2), int((pad + h * 0.30) * 2 - 1 * 2), 2 * 2, 2 * 2)
+    p.drawEllipse(QRectF(pad + w * 0.42 - 1.0, pad + h * 0.30 - 1.0, 2.0, 2.0))
     p.end()
     return pix
 
@@ -2760,18 +2762,55 @@ def _static_file(name):
     return cand if cand.exists() else None
 
 
-def follow_system(app, on_change=None):
+_SYSTEM_LISTENERS = {}
+
+
+def unfollow_system(app):
+    """断开该 app 上由 follow_system() 挂上的系统深浅色监听。无连接时幂等返回。"""
+    entry = _SYSTEM_LISTENERS.pop(id(app), None)
+    if entry is None:
+        return
+    hints, slot, target, cleanup = entry
+    try:
+        hints.colorSchemeChanged.disconnect(slot)
+    except (RuntimeError, TypeError):
+        pass
+    if target is not None and cleanup is not None:
+        try:
+            target.destroyed.disconnect(cleanup)
+        except (RuntimeError, TypeError):
+            pass
+
+
+def follow_system(app, on_change=None, receiver=None):
     """跟着 Windows 的深浅色走：系统一变就换主题（探针实测 styleHints().colorScheme() 在 Windows 上会给值）。
 
-    on_change(theme)：换完调一次（窗口用它更新侧边栏那颗按钮和模型的字色）。返回换主题那个函数。
+    on_change(theme)：换完调一次（窗口用它更新侧边栏那颗按钮和模型的字色）。
+    receiver：可选 QObject 宿主，宿主销毁后自动解绑并跳过回调；未传时自动识别 on_change 绑定方法的宿主。
+    返回换主题那个函数。
     """
-    from PySide6.QtCore import Qt
+    import shiboken6
+    from PySide6.QtCore import QObject, Qt
 
+    unfollow_system(app)
     hints = app.styleHints()
+    target = receiver
+    if target is None and on_change is not None:
+        owner = getattr(on_change, "__self__", None)
+        if isinstance(owner, QObject):
+            target = owner
+    app_key = id(app)
     state = {"theme": None}
 
-    def switch():
-        scheme = hints.colorScheme()
+    def switch(scheme=None):
+        if isinstance(app, QObject) and not shiboken6.isValid(app):
+            unfollow_system(app)
+            return
+        if target is not None and isinstance(target, QObject) and not shiboken6.isValid(target):
+            unfollow_system(app)
+            return
+        if scheme is None:
+            scheme = hints.colorScheme()
         theme = "light" if scheme == Qt.ColorScheme.Light else "dark"
         if theme != state["theme"]:
             state["theme"] = theme
@@ -2780,6 +2819,17 @@ def follow_system(app, on_change=None):
             if on_change is not None:
                 on_change(theme)
 
+    cleanup = None
+    if target is not None and isinstance(target, QObject):
+        def _on_destroyed(_obj=None):
+            cur = _SYSTEM_LISTENERS.get(app_key)
+            if cur is not None and cur[1] is switch:
+                unfollow_system(app)
+
+        cleanup = _on_destroyed
+        target.destroyed.connect(cleanup)
+
     hints.colorSchemeChanged.connect(switch)
+    _SYSTEM_LISTENERS[app_key] = (hints, switch, target, cleanup)
     switch()
     return switch
