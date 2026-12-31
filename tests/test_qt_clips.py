@@ -367,8 +367,200 @@ def copy_checks():
     return out
 
 
+# ---------- ⑥ 异步合并 / 终点微调 / 空值与事件名回归（A 类 Red-on-base）----------
+def regression_checks():
+    import threading
+    import time
+    import types
+    import shiboken6
+
+    out = {}
+
+    # 1. 缺失路径整批拦截（两段均缺 / 仅一段缺）
+    called = []
+    fake_hl = types.ModuleType("highlights")
+    fake_pr = types.ModuleType("panel_recordings")
+    fake_pr._ffmpeg = lambda: "ffmpeg"
+
+    def _record_merge(ff, paths, log=None):
+        called.append(list(paths))
+        return "/tmp/merged.mp4"
+
+    fake_hl.merge_clips = _record_merge
+    old_hl = sys.modules.get("highlights")
+    old_pr = sys.modules.get("panel_recordings")
+    sys.modules["highlights"] = fake_hl
+    sys.modules["panel_recordings"] = fake_pr
+    try:
+        missing_all = [
+            {"id": "m1", "clock": "00:10", "size_text": "1 MB",
+             "clip": {"name": "段一", "range": "00:00–00:10", "kinds": [], "edit": False}},
+            {"id": "m2", "clock": "00:10", "size_text": "1 MB",
+             "clip": {"name": "段二", "range": "00:10–00:20", "kinds": [], "edit": False}},
+        ]
+        card_miss = C.ClipsCard(clips=missing_all, can_save=False)
+        card_miss.toggle_merge(True)
+        card_miss.pick(0)
+        card_miss.pick(1)
+        card_miss.submit()
+        out["全缺路径拦住不合并"] = (
+            len(called) == 0 and card_miss.error.text() == C.MERGE_MISSING and card_miss._busy is False
+        )
+
+        missing_part = [
+            {"id": "p1", "clock": "00:10", "size_text": "1 MB", "path": "/tmp/p1.mp4",
+             "clip": {"name": "段一", "range": "00:00–00:10", "kinds": [], "edit": False}},
+            {"id": "p2", "clock": "00:10", "size_text": "1 MB", "path": "   ",
+             "clip": {"name": "段二", "range": "00:10–00:20", "kinds": [], "edit": False}},
+        ]
+        card_part = C.ClipsCard(clips=missing_part, can_save=False)
+        card_part.toggle_merge(True)
+        card_part.pick(0)
+        card_part.pick(1)
+        card_part.submit()
+        out["部分缺路径整批拦住"] = (
+            len(called) == 0 and card_part.error.text() == C.MERGE_MISSING and card_part._busy is False
+        )
+
+        # 2. 耗时 merge_clips 异步执行不阻塞主线程，重复点击被 _busy 拦截
+        started = threading.Event()
+        release = threading.Event()
+        worker_tids = []
+
+        def _slow_merge(ff, paths, log=None):
+            worker_tids.append(threading.get_ident())
+            started.set()
+            release.wait(timeout=3.0)
+            called.append(list(paths))
+            return "/tmp/merged_ok.mp4"
+
+        fake_hl.merge_clips = _slow_merge
+        ok_clips = [
+            {"id": "k1", "clock": "00:10", "size_text": "1 MB", "path": "/tmp/k1.mp4",
+             "clip": {"name": "段一", "range": "00:00–00:10", "kinds": [], "edit": False}},
+            {"id": "k2", "clock": "00:10", "size_text": "1 MB", "path": "/tmp/k2.mp4",
+             "clip": {"name": "段二", "range": "00:10–00:20", "kinds": [], "edit": False}},
+        ]
+        card_async = C.ClipsCard(clips=ok_clips, can_save=False)
+        got_merged = []
+        card_async.merged.connect(lambda ps: got_merged.append(list(ps)))
+        card_async.toggle_merge(True)
+        card_async.pick(0)
+        card_async.pick(1)
+        t0 = time.monotonic()
+        card_async.submit()
+        elapsed = time.monotonic() - t0
+        busy_mid = card_async._busy and card_async.submit_btn.text() == C.MERGE_SUBMIT_BUSY
+        # 连点第二次 submit 必须被 _busy 挡住
+        card_async.submit()
+        in_worker = started.wait(timeout=1.5) and worker_tids and worker_tids[0] != threading.get_ident()
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (card_async._busy or not got_merged):
+            app.processEvents()
+            time.sleep(0.01)
+        out["异步合并立刻返回不卡主线程"] = elapsed < 0.5 and busy_mid and bool(in_worker)
+        out["异步合并完成后复位并发信号"] = (
+            card_async._busy is False
+            and card_async.submit_btn.text() == C.MERGE_SUBMIT
+            and got_merged == [["/tmp/k1.mp4", "/tmp/k2.mp4"]]
+            and len(called) == 1
+        )
+
+        # 3. 后台合并异常回传主线程并复位
+        def _fail_merge(ff, paths, log=None):
+            raise RuntimeError("ffmpeg 失败")
+
+        fake_hl.merge_clips = _fail_merge
+        got_merged_err = []
+        card_err = C.ClipsCard(clips=ok_clips, can_save=False)
+        card_err.merged.connect(lambda ps: got_merged_err.append(ps))
+        card_err.toggle_merge(True)
+        card_err.pick(0)
+        card_err.pick(1)
+        card_err.submit()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and card_err._busy:
+            app.processEvents()
+            time.sleep(0.01)
+        out["异步合并异常显示错误并复位"] = (
+            card_err._busy is False and card_err.error.text() == "ffmpeg 失败" and got_merged_err == []
+        )
+
+        # 4. 合并进行中销毁 ClipsCard 安全忽略回调
+        started2 = threading.Event()
+        release2 = threading.Event()
+        finished2 = threading.Event()
+
+        def _slow_merge_destroy(ff, paths, log=None):
+            started2.set()
+            release2.wait(timeout=3.0)
+            finished2.set()
+            return "/tmp/merged_dead.mp4"
+
+        fake_hl.merge_clips = _slow_merge_destroy
+        card_dead = C.ClipsCard(clips=ok_clips, can_save=False)
+        dead_merged = []
+        card_dead.merged.connect(lambda ps: dead_merged.append(ps))
+        card_dead.toggle_merge(True)
+        card_dead.pick(0)
+        card_dead.pick(1)
+        card_dead.submit()
+        started2.wait(timeout=1.5)
+        shiboken6.delete(card_dead)
+        release2.set()
+        finished2.wait(timeout=1.5)
+        app.processEvents()
+        time.sleep(0.02)
+        app.processEvents()
+        out["销毁后回调安全忽略不崩"] = dead_merged == [] and not shiboken6.isValid(card_dead)
+    finally:
+        if old_hl is None:
+            sys.modules.pop("highlights", None)
+        else:
+            sys.modules["highlights"] = old_hl
+        if old_pr is None:
+            sys.modules.pop("panel_recordings", None)
+        else:
+            sys.modules["panel_recordings"] = old_pr
+
+    # 5. 终点微调按钮 prev/next 必须发 ("end", "prev") / ("end", "next")
+    panel = C.EditPanel(edit=EDIT, item={"full_id": "x"})
+    end_events = []
+    panel.nudged.connect(lambda which, key: end_events.append((which, key)))
+    panel.groups[1].buttons["prev"].click()
+    panel.groups[1].buttons["next"].click()
+    panel.groups[0].buttons["prev"].click()
+    out["终点微调映射为 end"] = end_events == [("end", "prev"), ("end", "next"), ("start", "prev")]
+
+    # 6. start/end 为 None 时 check_pieces / piece_view / EditPanel.select 不抛 TypeError
+    none_pieces = [{"start": None, "end": None}]
+    try:
+        chk = C.check_pieces(none_pieces, 100)
+        pv = C.piece_view(none_pieces[0], 1)
+        panel_none = C.EditPanel(edit={"pieces": none_pieces}, item={"full_id": "x"})
+        panel_none.select(0)
+        out["None 时间戳不抛 TypeError"] = (
+            chk["total"] == 0.0
+            and pv["start"] == 0.0
+            and pv["end"] == 0.0
+            and panel_none.zoom_range.text() == "00:00–00:00"
+            and panel_none.zoom_span.text() == f"0.0 {C.EDIT_ZOOM_SPAN_TAIL}"
+        )
+    except TypeError:
+        out["None 时间戳不抛 TypeError"] = False
+
+    # 7. ClipTile.set_data 使用 kind_name 将 ev-* 类名转为中文事件名
+    tile = C.ClipTile(data={"id": "t1", "kinds": []})
+    tile.set_data({"id": "t1", "name": "高光", "line": "00:01–00:05 · 1 MB",
+                   "clock": "00:04", "kinds": ["ev-kill", "ev-champion"]})
+    out["ClipTile.set_data 显示中文事件名"] = tile.kinds.text() == "击杀 冠军"
+    return out
+
+
 groups = (("clips_checks", clips_checks), ("edit_checks", edit_checks),
-          ("card_checks", card_checks), ("panel_checks", panel_checks), ("copy_checks", copy_checks))
+          ("card_checks", card_checks), ("panel_checks", panel_checks), ("copy_checks", copy_checks),
+          ("regression_checks", regression_checks))
 def main():
     good = total = 0
     for name, func in groups:
