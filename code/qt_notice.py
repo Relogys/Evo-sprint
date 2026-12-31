@@ -233,6 +233,7 @@ __all__ = ["TITLE", "TAB_NAMES", "NOTICE_TAG", "IMPORTANT_TAG", "NEW_TAG", "KEEP
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
                                QListWidgetItem, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+import shiboken6
 
 from qt_feedback import _Themed  # 主题那一套
 
@@ -343,6 +344,7 @@ class NoticeCenter(_Themed, QDialog):
 
     def __init__(self, parent=None, data=None, changelog_path=None):
         QDialog.__init__(self, parent if isinstance(parent, QWidget) else None)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setObjectName("evoNcDialog")
         self.setWindowTitle(TITLE)
         self.resize(880, 600)
@@ -537,6 +539,10 @@ class NoticeCenter(_Themed, QDialog):
         self.tabs["log"].set_badge(counts[1])
         self.keep.setChecked(bool(self._data.get("closed")))
         self.empty.setText(empty_text(self._data))
+        has_notices = bool(notices_of(self._data))
+        self.empty.setVisible(not has_notices)
+        self.empty_btn.setVisible((self._data or {}).get("enabled") is False)
+        self.list.setVisible(has_notices)
         self.select(tab_of(self._data))  # 不是 data["tab"]：模板 105 行是算出来的（第 29 轮踩过）
         return self
 
@@ -668,7 +674,28 @@ def open_notice_center(parent=None, data=None, changelog_path=None, key=None):
     ⚠ `data` 缺省得自己 `view()` 一份：`NoticeCenter.__init__` 是 `data or blank_view()`，
     不传就是一份**空的** —— 公告列表、版本号、`closed` 全没，卡片开着一条公告都不显示。
     """
-    dialog = NoticeCenter(parent, data if data is not None else view(), changelog_path)
+    view_data = data if data is not None else view()
+    if isinstance(parent, QWidget):
+        existing = getattr(parent, "_notice_dialog", None)
+        if isinstance(existing, NoticeCenter) and shiboken6.isValid(existing):
+            if changelog_path is not None:
+                existing._changelog_path = changelog_path
+            existing.set_data(view_data)
+            existing.open_tab(key)
+            existing.apply_theme()
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return existing
+    dialog = NoticeCenter(parent, view_data, changelog_path)
+    if isinstance(parent, QWidget):
+        parent._notice_dialog = dialog
+
+        def _clear_ref(_obj=None, host=parent, target=dialog):
+            if shiboken6.isValid(host) and getattr(host, "_notice_dialog", None) is target:
+                host._notice_dialog = None
+
+        dialog.destroyed.connect(_clear_ref)
     dialog.open_tab(key)
     dialog.apply_theme()
     if isinstance(parent, QWidget):

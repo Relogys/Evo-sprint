@@ -34,6 +34,7 @@ CDK 那三个框、`send_logs` 弹窗、鸣谢那排头像（`tools/contributors
 from contextlib import ExitStack, closing, contextmanager
 import json
 from pathlib import Path
+import threading
 
 import app_settings
 
@@ -1117,6 +1118,7 @@ __all__ = ["CATEGORIES", "GENERAL_ROWS", "SOUND_ROWS", "RECOG_ROWS", "VIDEO_ROWS
 #: ⚠ 第 125 轮：`QTimer` 提到模块级 —— `_apply_layout` 要在 `resizeEvent` 里丢一发
 #: `singleShot(0)`（当场翻布局那一版崩在 `show()` 那一发上）
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
+import shiboken6
 #: ⚠ 第 123 轮补：`QPen`（`:1877` 那个字母头像 `paintEvent` 里 `painter.setPen(QPen(...))`）
 #: 从来没 import 过 —— 第 108 轮那个类建出来画第一个字母就 `NameError`，而 `ruff --select F821`
 #: 到第 123 轮 agent-2 量 `--min 4` 那六条的时候才顺带报出来
@@ -3440,11 +3442,14 @@ class SettingsPage(_Themed, QWidget):
     """
 
     back = Signal()
+    _shots_ready = Signal(int, object, object)
 
     def __init__(self, parent=None, defer=True, data=None, rec_view=None):
         QWidget.__init__(self, parent)
         self.setObjectName("evoSettings")
         self._loaded = not defer
+        self._shots_gen = 0
+        self._shots_ready.connect(self._apply_shots_result, Qt.ConnectionType.QueuedConnection)
         import qt_rec_settings  # 录像那一栏的数据
 
         #: 录像那一栏要不要显示，外面算好传进来（collect 和 showEvent 都用它，别调两次）
@@ -3601,17 +3606,15 @@ class SettingsPage(_Themed, QWidget):
             # 不挡这一次 show。
             self.updateGeometry()
             self.update()
-            from PySide6.QtCore import QTimer
-
-            QTimer.singleShot(0, self._wipe)
+            QTimer.singleShot(0, self, self._wipe)
         # 截图统计取真数（第 80 轮）：放在 `_loaded` 那个 if 外面 —— 切走再切回来
         # `busy()` 已经是 False 了，`reload_shots` 自己会跳过，不用重复判断
-        from PySide6.QtCore import QTimer
-
-        QTimer.singleShot(0, self.reload_shots)
+        QTimer.singleShot(0, self, self.reload_shots)
 
     def _wipe(self):
         """第一次显示那一遍的残影擦干净（showEvent 里 updateGeometry 之后跑）。"""
+        if not shiboken6.isValid(self):
+            return
         self.updateGeometry()
         self.update()
         for section in self.pages.values():
@@ -4932,22 +4935,45 @@ class SettingsPage(_Themed, QWidget):
 
         `ShotsBlock.asked` 那个信号是同一个口子的另一半（删完要重数，`delete_now()` 发它）；
         第 28 轮声明了信号、`delete_now` 也 emit 了，**全仓库没有一个 connect**。"""
+        if not shiboken6.isValid(self):
+            return None
         block = self.shots_block()
-        if block is None or not block.busy():
+        if block is None or not shiboken6.isValid(block) or not block.busy():
             return block
-        import qt_shots
-        import screenshots
+        self._shots_gen += 1
+        gen = self._shots_gen
 
-        #: ⚠ 第 118 轮：原来这儿自己 `screenshots.usage()` 又拼了一份六键字典，
-        #: 和 `qt_shots.collect(conn)` 那份**重复**（`_shots.html` 那三个宏认的键就是
-        #: `collect()` 那份）。换成一句 `collect()` —— 两个 `ShotsBlock`（usage + clean，
-        #: twin 互指）都从这一份走，`error` / `count is None` 那两支也归 `counted()` 判
-        try:
-            block.set_shots(qt_shots.collect(self._shots_conn()), screenshots.in_project())
-        except Exception:  # noqa: BLE001
+        def _worker():
+            # 此处有意为之 后台线程独立开库不跨线程共用主线程连接
+            try:
+                import qt_shots
+                import screenshots
+
+                data = qt_shots.collect(None)
+                locked_ = bool(screenshots.in_project())
+            except Exception:  # noqa: BLE001
+                data, locked_ = None, None
+            if shiboken6.isValid(self):
+                try:
+                    self._shots_ready.emit(gen, data, locked_)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, name="evo-shots-collect", daemon=True).start()
+        return block
+
+    def _apply_shots_result(self, gen, data, locked_):
+        """后台截图统计完成后在主线程回写 ShotsBlock 并丢弃过期代数结果。"""
+        if not shiboken6.isValid(self) or gen != self._shots_gen:
+            return
+        block = self.shots_block()
+        if block is None or not shiboken6.isValid(block):
+            return
+        if data is None:
             # 数不出来就当没数：留着「正在统计…」，别把整页带崩
             block.refresh()
-        return block
+            return
+        block.set_shots(data, locked_)
 
     def _shots_conn(self):
         """优先复用窗口的连接，不存在时返回 None 交由 qt_shots.collect 统一开关临时连接。"""
@@ -4990,7 +5016,7 @@ class SettingsPage(_Themed, QWidget):
         #: ⚠ 第 127 轮：**档位带进去**，别在回调里重新算 —— 那一发跑起来的时候页面可能正在
         #: 重新布局、`width()` 读到 0 → `below` 算成 False → 300 那一档又翻回宽档（测试抓的）
         self._side_below = below
-        QTimer.singleShot(0, lambda: self._swap_side(below))
+        QTimer.singleShot(0, self, lambda b=below: self._swap_side(b))
 
     def _nav_pill(self):
         """≤679 那一档九颗按钮变药丸（`style_motion.css:84-86`）。
@@ -5032,6 +5058,8 @@ class SettingsPage(_Themed, QWidget):
         ⚠ 按钮在容器之间**挪**（`addWidget` 时它已经在别的布局里 = 挪过去）；行容器本身不动、
         不 `removeWidget`、不 `deleteLater`（铁律 32 + 第 124/125 轮那两发段错误那一族）。
         宽档走同一套：`[1] * 8` = 八行各一颗 = 看着就是一列。"""
+        if not shiboken6.isValid(self):
+            return None
         rows = self._nav_rows()
         if not force and rows == self.nav_rows:
             return
@@ -5090,6 +5118,8 @@ class SettingsPage(_Themed, QWidget):
 
         ⚠ 挪下来那一档右列的**固定宽 300 得放掉**（不然最小宽还是 300 上下、528 照样进不来），
         换成吃满一行 + 最高 `SIDE_MAX_H` 内部滚动 —— 网页那一档 `.settings-side` 也是这个性质。"""
+        if not shiboken6.isValid(self):
+            return
         below = (0 < self.width() <= SETTING_SIDE_BELOW) if below is None else bool(below)
         self._side_below = below
         self.body_layout.setDirection(QBoxLayout.Direction.TopToBottom if below
@@ -5127,7 +5157,7 @@ class SettingsPage(_Themed, QWidget):
         #: `AttributeError` 落在 `resizeEvent` 这个 C++ override 里 → 铁律 30 只印一行，
         #: 事件半处理 → `page_checks` 的 `show()` 直接 `0xC0000005`）
         if self._nav_rows() != self.nav_rows:
-            QTimer.singleShot(0, self._relayout_nav)
+            QTimer.singleShot(0, self, self._relayout_nav)
         stacked = self.width() <= SETTING_STACKED_AT
         if stacked == self._page_stacked:
             return
