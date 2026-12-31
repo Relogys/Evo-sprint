@@ -137,10 +137,6 @@ def reason_error(text, reason):
         return "写一句推荐理由"
     if len(reason) > REASON_MAX:
         return f"太长了（最多 {REASON_MAX} 个字）"
-    bad = blocked()
-    for word, _text in bad.items():
-        if word in reason:
-            return _text if word == "words" else _text
     if find_link(reason):
         return blocked()["link"]
     return ""
@@ -205,9 +201,12 @@ __all__ = ["TITLE", "KIND_LEGEND", "DONE_TEXT", "BUSY_TEXT", "URL_PLACEHOLDER", 
 # ---------- Qt 那一半 ----------
 # ⚠ 第 118 轮 ruff 抓出来六个从来没用过的（`Path`、`Signal`、`QButtonGroup`、`QFrame`、
 # `qt_theme`，加上下面那条 `qt_settings` 的 import）—— 全仓库没有一处从外面拿的，删
-from PySide6.QtCore import Qt
+import threading
+
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
                                QPlainTextEdit, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+from shiboken6 import isValid
 
 from qt_feedback import _Themed  # 主题那一套（colors / set_theme）
 # ⚠ 那条 `from qt_settings import SettingRow, SwitchBox` 也在上面删掉的六个里：**从来没用过** ——
@@ -237,14 +236,18 @@ class PlatformCombo(QComboBox):
 class RecommendDialog(_Themed, QDialog):
     """三页：表单 → 忙碌 → 收到。"""
     DIALOG_WIDTH = 560  # 网页 `.dialog` 那一档的宽
+    _submitted = Signal(object)
 
     def __init__(self, parent=None, cfg=None):
         # parent 可能不是 QWidget（open_dialog 的宿主是个普通对象）：不是就自己当顶层窗口
         QDialog.__init__(self, parent if isinstance(parent, QWidget) else None)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setObjectName("evoRecDialog")
         self.setWindowTitle(TITLE)
         self.resize(460, 400)
         self._cfg = cfg or config()
+        self._sending = False
+        self._submitted.connect(self._on_submitted)
         box = QVBoxLayout(self)
         box.setContentsMargins(20, 16, 20, 16)
         box.setSpacing(10)
@@ -437,19 +440,23 @@ class RecommendDialog(_Themed, QDialog):
         return self.stack.currentIndex()
 
     def show_error(self, text, key=""):
-        self.err.setText(text)
-        self.err.setVisible(bool(text))
+        form_only = bool(text) and key == ""
+        self.err.setText(text if form_only else "")
+        self.err.setVisible(form_only)
         for label, one in (("url", self.url_err), ("platform", self.platform_err), ("reason", self.reason_err)):
-            one.setText(text if key in ("", label) else "")
-            one.setVisible(bool(text) and key in ("", label))
+            show = bool(text) and key == label
+            one.setText(text if show else "")
+            one.setVisible(show)
         #: ⚠ 第 298 轮：`_esports_recommend.html:102` JS setAttribute("aria-invalid")
         #: ——网页读屏念「无效」。壳里 url 报错时补 accessibleDescription 报无效态
-        err_text = text if key in ("", "url") else ""
+        err_text = text if key == "url" else ""
         self.url.setAccessibleDescription(f"{err_text}（无效）" if err_text else URL_PLACEHOLDER)
         return text
 
     def send(self):
         """三格一起查 → 发 → 走三页（模板 `:152-160` 那一串）。"""
+        if self._sending:
+            return self.stack.currentIndex()
         got = self.values()
         key, text = form_error(got["url"], got["platform"], got["reason"])
         if not key:
@@ -459,15 +466,36 @@ class RecommendDialog(_Themed, QDialog):
             self.show_error(text, key)
             return self.stack.currentIndex()
         self.show_error("")
+        self._sending = True
+        self.submit.setEnabled(False)
         self.step(1)
-        out = create(got["url"], got["kind"], got["platform"], got["reason"])
+
+        def _worker():
+            try:
+                out = create(got["url"], got["kind"], got["platform"], got["reason"])
+            except Exception:  # noqa: BLE001
+                out = {"ok": False, "error": "Evo 的后台没有回答"}
+            if isValid(self):
+                try:
+                    self._submitted.emit(out)
+                except RuntimeError:
+                    return
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return self.stack.currentIndex()
+
+    def _on_submitted(self, out):
+        if not isValid(self):
+            return
+        self._sending = False
+        self.submit.setEnabled(True)
+        out = out if isinstance(out, dict) else {"ok": bool(out)}
         if out.get("ok"):
             self.step(2)
         else:
             #: `:170` `res.error`、`:167` catch 那句「Evo 的后台没有回答」
             self.show_error("没提交上：" + (out.get("error") or "Evo 的后台没有回答"))
             self.step(0)
-        return self.stack.currentIndex()
 
     def apply_theme(self):
         colors = self.colors()
@@ -494,9 +522,12 @@ def attach_button(page, cfg=None):
 
 def open_dialog(page, cfg=None):
     dialog = getattr(page, "_rec_dialog", None)
-    if dialog is None:
+    if dialog is None or not isValid(dialog):
         dialog = RecommendDialog(page, cfg)
         page._rec_dialog = dialog
+        dialog.destroyed.connect(
+            lambda _obj=None, p=page, d=dialog:
+            setattr(p, "_rec_dialog", None) if getattr(p, "_rec_dialog", None) is d else None)
     dialog.fill()
     dialog.step(0)
     dialog.show()

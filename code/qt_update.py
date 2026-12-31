@@ -246,6 +246,7 @@ class Progress(_Themed, QWidget):
         self._bar = QFrame(self._track)
         self._bar.setObjectName("evoProgressBar")
         self._percent = 0
+        self._busy = False
         self._place()
 
     def resizeEvent(self, event):  # noqa: N802
@@ -254,7 +255,12 @@ class Progress(_Themed, QWidget):
 
     def _place(self):
         """那条按百分比摆（`_place` 单独一个方法：`set_percent` 和 `resizeEvent` 都要它）。"""
-        width = max(0, int(self.width() * self._percent / 100.0))
+        total = max(0, self.width())
+        self._track.setGeometry(0, 0, total, BAR_H)
+        if self._busy:
+            width = max(1, int(total * 0.35)) if total > 0 else 0
+        else:
+            width = max(0, int(total * self._percent / 100.0))
         self._bar.setGeometry(0, 0, width, BAR_H)
 
     def set_percent(self, percent):
@@ -269,11 +275,9 @@ class Progress(_Themed, QWidget):
 
     def set_busy(self, on):
         """解压那一档（`.progress-busy`）：不知道还要多久，摆三分之一宽。"""
-        if on:
-            self._bar.setGeometry(0, 0, max(1, int(self.width() * 0.35)), BAR_H)
-        else:
-            self._place()
-        return bool(on)
+        self._busy = bool(on)
+        self._place()
+        return self._busy
 
 
 class UpdateBanner(_Themed, QFrame):
@@ -367,7 +371,9 @@ class UpdateBanner(_Themed, QFrame):
             self.text.setText(f"Evo {version} 没装上：{got.get('error') or ''}。"
                               f"可以在「设置」页重试，或者去官网下载新版本。")
         self._base = self.text.text()
+        self._show_progress(None, "")
         self._show_buttons([])
+        self._draw_icon()
         self.setVisible(True)
         return self
 

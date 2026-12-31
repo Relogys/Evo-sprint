@@ -1090,13 +1090,11 @@ class AskDialog(_Themed, QDialog):
         self._move = MoveBanner(self.stack)
         self.stack.addWidget(self._move)
         self._cards = {}
+        self._dynamic = rows is None
         if rows is None:
             rows = asks(conn)
         for row in rows:
-            card = AskCard(row, self.stack)
-            card.answered.connect(self._answered)
-            self.stack.addWidget(card)
-            self._cards[row.get("key", "")] = card
+            self._mount_card(row)
         self._name = None
         if question:
             self._name = NameAskCard(question, self.stack)
@@ -1166,6 +1164,16 @@ class AskDialog(_Themed, QDialog):
         card = self._cards.get(key)
         return card.set_blocked(text) if card is not None else ""
 
+    def _mount_card(self, row, index=None):
+        card = AskCard(row, self.stack)
+        card.answered.connect(self._answered)
+        if index is None:
+            self.stack.addWidget(card)
+        else:
+            self.stack.insertWidget(index, card)
+        self._cards[row.get("key", "")] = card
+        return card
+
     # ---------- 答一件 ----------
     def _answered(self, key, value):
         """一颗按钮按下去：写回 → 发信号 → 翻下一页。
@@ -1182,6 +1190,15 @@ class AskDialog(_Themed, QDialog):
             got = answer(key, value, self._conn, self._question)
         self._note = got.get("note") or ""
         self.answered.emit(key, value)
+        next_idx = self.stack.currentIndex() + 1
+        at_cards_end = next_idx >= self.stack.count() or self.stack.widget(next_idx) is self._name
+        if self._dynamic and key not in ("old_data", NAME_KEY) and at_cards_end:
+            for row in asks(self._conn):
+                next_key = row.get("key", "")
+                if next_key and next_key not in self._cards:
+                    card = self._mount_card(row, index=next_idx if next_idx < self.stack.count() else None)
+                    card.set_theme(self._theme)
+                    break
         if self.stack.currentIndex() + 1 >= self.stack.count():
             self.asked_done.emit()
             return ""
@@ -1230,7 +1247,9 @@ def ask_dialog(conn=None, parent=None, job=None, result=None, later=False):
     question = None if later else name_view(conn)
     if not rows and question is None and job is None and result is None:
         return None
-    return AskDialog(parent, conn=conn, rows=rows, question=question, job=job, result=result)
+    dlg = AskDialog(parent, conn=conn, rows=rows, question=question, job=job, result=result)
+    dlg._dynamic = True
+    return dlg
 
 
 def poll_job(box):
