@@ -32,11 +32,13 @@ QLabel 文字（链接/标题）· property（ariaLive/ariaLabel 动态值）。
 """
 
 import argparse
+import base64
 import importlib
 import logging
 import sys
 from pathlib import Path
 
+import shiboken6
 from PySide6.QtCore import QEvent, Signal, Qt, QTimer
 from PySide6.QtGui import QIcon, QPixmap  # QPixmap：账户对话框「绑定微信」领到的那个码
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog,
@@ -98,6 +100,7 @@ class SideBar(QWidget):
     page_chosen = Signal(str)
     theme_chosen = Signal(str)
     messages_chosen = Signal()
+    collapsed_changed = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -285,7 +288,12 @@ class SideBar(QWidget):
         self.set_collapsed(not self._collapsed)
 
     def set_collapsed(self, collapsed):
+        collapsed = bool(collapsed)
+        changed = self._collapsed != collapsed
         self._collapsed = collapsed
+        # 此处有意为之 先发信号让主窗释放 body 最小宽 再改侧栏固定宽避免撑大窗口
+        if changed:
+            self.collapsed_changed.emit(collapsed)
         self.setFixedWidth(qt_theme.SIDE_W_COLLAPSED if collapsed else qt_theme.SIDE_W)
         #: ⚠ 第 114 轮：`theme_btn` 原来跟着一起藏 —— 网页那边收起时主题按钮只是**挪到最下面**
         #: （`:187` `{% import "_side.html" as side %}… side.theme_button('side-theme-bottom')`，
@@ -458,6 +466,9 @@ class EvoWindow(
         self._theme = qt_theme.DEFAULT_THEME
         self._current = None
         self._open_video = None  # 战绩页「查看录像」带过来的录像 id（第 60 轮）
+        self._closing = False
+        self._page_gen = 0
+        self._page_slots = {}
         self._building = set()  # 正在摆骨架等下一帧的页（第 61 轮切页卡顿）
         self._stubs = {}  # key -> 那张骨架（ComingPage note=…），换完就删
         self._rounded = False
@@ -474,6 +485,7 @@ class EvoWindow(
         self.sidebar.installEventFilter(self)   # 键盘 / 鼠标按下去那两下（自动收起要用）
         self.sidebar.page_chosen.connect(self.show_page)
         self.sidebar.theme_chosen.connect(self.apply_theme)
+        self.sidebar.collapsed_changed.connect(lambda _c: self._clamp_body())
         # 占用那张卡自己喊「该量一次了」；铃铛的没读数每 5 秒问一次本机那个文件
         self.sidebar.side.usage.asked.connect(self._refresh_usage)
         # 账户那一行：网页是弹 `#acct-menu`（看哪个游戏账号 / 账户设置），
@@ -549,7 +561,84 @@ class EvoWindow(
         qt_chrome.install(self)
         #: `base.html:80-400` 那七个「第一次打开要问的」`<dialog>`（第 117 轮）。
         #: 第一帧不等它 —— 没一道门该问的时候 `ask_dialog()` 直接回 None
-        QTimer.singleShot(0, self._ask_first_run)
+        self._schedule_ui(self._ask_first_run)
+
+    def _schedule_ui(self, fn, delay=0):
+        """宿主绑定的单次延迟回调 关窗或控件已销毁时直接跳过"""
+        if self._closing or not shiboken6.isValid(self):
+            return False
+
+        def _run():
+            if self._closing or not shiboken6.isValid(self):
+                return
+            fn()
+
+        QTimer.singleShot(delay, self, _run)
+        return True
+
+    def _get_page_slot(self, slot):
+        page = self._page_slots.get(slot)
+        if page is not None and not shiboken6.isValid(page):
+            self._page_slots.pop(slot, None)
+            return None
+        return page
+
+    def _set_page_slot(self, slot, page):
+        if page is None:
+            self._page_slots.pop(slot, None)
+        else:
+            self._page_slots[slot] = page
+
+    @property
+    def _account_view(self):
+        return self._get_page_slot("account")
+
+    @_account_view.setter
+    def _account_view(self, page):
+        self._set_page_slot("account", page)
+
+    @property
+    def _rec_watch_page(self):
+        return self._get_page_slot("rec_watch")
+
+    @_rec_watch_page.setter
+    def _rec_watch_page(self, page):
+        self._set_page_slot("rec_watch", page)
+
+    @property
+    def _watch_page(self):
+        return self._get_page_slot("watch")
+
+    @_watch_page.setter
+    def _watch_page(self, page):
+        self._set_page_slot("watch", page)
+
+    @property
+    def _messages_page(self):
+        return self._get_page_slot("messages")
+
+    @_messages_page.setter
+    def _messages_page(self, page):
+        self._set_page_slot("messages", page)
+
+    def reset_pages(self):
+        """统一重置页面注册表并递增代数令牌 作废所有旧连接页面与在途建页回调"""
+        self._page_gen += 1
+        seen = set()
+        for group in (self._pages.values(), self._stubs.values(), self._page_slots.values()):
+            for page in list(group):
+                if page is None or id(page) in seen:
+                    continue
+                seen.add(id(page))
+                if shiboken6.isValid(page):
+                    if self.pages.indexOf(page) >= 0:
+                        self.pages.removeWidget(page)
+                    page.deleteLater()
+        self._pages.clear()
+        self._stubs.clear()
+        self._building.clear()
+        self._page_slots.clear()
+        return self._page_gen
 
     # ---------- 顶上那几条校准提醒 ----------
     def _build_update(self):
@@ -575,7 +664,7 @@ class EvoWindow(
         #: 要 `import updater` + `update_check.known_newer()` 读一次设置 —— 在 `__init__` 里
         #: 同步跑就把这一跳算进第一帧了（量过：0.30 → 0.36 秒）。
         #: 网页那边是模板渲染时就带着，可那一页本来就要重画；壳里第一帧不该等它
-        QTimer.singleShot(0, self.refresh_update)
+        self._schedule_ui(self.refresh_update)
         return bar
 
     def _side_accounts(self):
@@ -676,7 +765,7 @@ class EvoWindow(
                     reload_()
                 except Exception:  # noqa: BLE001
                     pass
-        self.show_page(self.page_name if hasattr(self, "page_name") else "overview")
+        self.show_page(self._current or "overview")
         return which
 
     def reconnect_db(self):
@@ -696,13 +785,7 @@ class EvoWindow(
                 old.close()
             except Exception:  # noqa: BLE001  旧连接关不关得掉不影响新连接
                 pass
-        #: 页缓存全丢：骨架机制会在切回来时重摆
-        for page in list(self._pages.values()):
-            self.pages.removeWidget(page)
-            page.deleteLater()
-        self._pages = {}
-        self._stubs = {}
-        self._building = set()
+        self.reset_pages()
         current = getattr(self, "_current", None) or "overview"
         self.show_page(current)
         return self._conn
@@ -711,6 +794,8 @@ class EvoWindow(
         """重算那一条（`panel_app.py:283-284` 那两行：`updater.state(offer)` + `take_result()`）。
 
         没有新版本、没有刚更新完的结果 → 整条不占位。节拍跟着 phase 走（`poll_ms()`）。"""
+        if self._closing or not shiboken6.isValid(self):
+            return ""
         import qt_update
 
         try:
@@ -1127,11 +1212,18 @@ class EvoWindow(
         db = self._cloud_db()
         got = qt_cloud.start_bind(db)
         image = None
-        raw = str(got.get("image") or "")
+        raw = str(got.get("image") or "").strip()
         if raw:
-            pix = QPixmap()
-            pix.loadFromData(raw.encode("utf-8"))  # 云端给的本来就是 base64 文本
-            image = pix if not pix.isNull() else None
+            if raw.startswith("data:") and "," in raw:
+                raw = raw.split(",", 1)[1]
+            try:
+                data = base64.b64decode(raw)
+            except Exception:  # noqa: BLE001
+                data = b""
+            if data:
+                pix = QPixmap()
+                pix.loadFromData(data)
+                image = pix if not pix.isNull() else None
         box = qt_cloud.open_bind(parent=dialog, view=card.view(), image=image, svg=str(got.get("svg") or ""),
                                  db_path=db)
         box.feed_bind(got)
@@ -1187,16 +1279,17 @@ class EvoWindow(
 
         got = {}
         try:
-            ids = [one.get("id") for one in (page.data().get("players") or []) if one.get("room")]
+            players = [one for one in (page.data().get("players") or []) if one.get("id") and one.get("room")]
             found = panel_esports.players_status(
-                [{"id": pid, "platform": one.get("platform"), "room": one.get("room")}
-                 for pid, one in zip(ids, page.data().get("players") or []) if pid], 60)
+                [{"id": one["id"], "platform": one.get("platform"), "room": one.get("room")}
+                 for one in players], 60)
             got = {pid: panel_esports.status_view(got_) for pid, got_ in found.items()}
         except Exception:  # noqa: BLE001  问不到就不点亮
             got = {}
         return page.set_status(got)
 
     def showEvent(self, event):
+        self._closing = False
         super().showEvent(event)
         import qt_shell
 
@@ -1222,6 +1315,7 @@ class EvoWindow(
         """用户关窗口：停表并告诉托盘（Evo 还在托盘里）。只报一次。"""
         import qt_shell
 
+        self._closing = True
         for timer in (
             getattr(self, "_usage_timer", None),
             getattr(self, "_unread_timer", None),
@@ -1439,12 +1533,16 @@ class EvoWindow(
         """
         return TITLES.get(key) or key.split(".")[0]
 
-    def _defer_build(self, key, open_id):
+    def _defer_build(self, key, open_id=None, gen=None):
         """骨架那一帧画完了，再排一帧建真页（见 `show_page` 里那两层 singleShot）。"""
-        QTimer.singleShot(0, lambda k=key, oid=open_id: self._swap_in(k, oid))
+        if self._closing or not shiboken6.isValid(self):
+            return False
+        if gen is not None and gen != self._page_gen:
+            return False
+        self._schedule_ui(lambda k=key, oid=open_id, g=gen: self._swap_in(k, oid, g))
         return True
 
-    def _swap_in(self, key, open_id=None):
+    def _swap_in(self, key, open_id=None, gen=None):
         """骨架换成真页（`show_page` 摆在 `QTimer.singleShot(0)` 里的那个下一帧）。
 
         位置要接着骨架：`insertWidget(骨架的 index)`，删骨架，建真页，接线，换过去。
@@ -1456,16 +1554,20 @@ class EvoWindow(
         `setCurrentWidget(real)` 照样抢回来——又切回反馈。现在只有这一页
         **还是当前在看的那页**才切，否则只建不抢。
         """
+        if self._closing or not shiboken6.isValid(self):
+            return False
+        if gen is not None and gen != self._page_gen:
+            return False
         self._building.discard(key)
         stub = self._stubs.pop(key, None)
-        existing = self._pages.pop(key, None)  # 骨架那一份（或者中间到的真页）
+        existing = self._pages.get(key)
         #: ⚠ 要在摘骨架**之前**问「现在看的是不是它」——`removeWidget` 之后
         #: `currentWidget()` 就再也不是那个骨架了（第 148 轮头一遍就栽在这：
         #: stay 永远 False，工具页/播放页换进去不切过来，完善度总账 7 个孤儿）
-        was_current = self.pages.currentWidget() is stub
+        was_current = stub is not None and self.pages.currentWidget() is stub
         already = stub is None and existing is not None
         if already:
-            real = existing  # 真页已经在栈里（同步建的），别再建一份
+            real = existing  # 真页已经在栈里 保留 self._pages[key] 映射不重复构造
         else:
             index = self.pages.indexOf(stub) if stub is not None else self.pages.count()
             if stub is not None:
@@ -1575,7 +1677,8 @@ class EvoWindow(
             # 反馈页 A 段 2 ms 但 B 段还是 1494 ms，就是骨架没画出来）。
             # 套两层：show_page 返回 → paint 骨架 → 处理第一个 timer → 第二个 timer
             # 里 `_swap_in` 建真页。
-            QTimer.singleShot(0, lambda k=key, oid=open_id: self._defer_build(k, oid))
+            gen = self._page_gen
+            self._schedule_ui(lambda k=key, oid=open_id, g=gen: self._defer_build(k, oid, g))
             return True
         self.pages.setCurrentWidget(page)
         self.sidebar.select(key)
@@ -1606,9 +1709,10 @@ class EvoWindow(
         key = key if key is not None else (self._current or "")
         full = str(key).split(".")[0] in WRAP_PAGES
         cap = 16777215 if full else qt_theme.CONTENT_MAX_W
+        body.setMinimumWidth(0)
         body.setMaximumWidth(cap)
         # 宽度下一帧再定：resizeEvent 里侧栏的宽还没跟上，当场算会偏
-        QTimer.singleShot(0, self._place_body)
+        self._schedule_ui(self._place_body)
         return None if full else cap
 
     def _auto_collapse_side(self):
@@ -1632,6 +1736,8 @@ class EvoWindow(
 
     def _place_body(self):
         """`.wrap` 的 `margin: 0 auto`：可用宽没到 1200 就铺满，超出的由两边弹簧平分。"""
+        if self._closing or not shiboken6.isValid(self):
+            return None
         body = self._body
         if body is None:
             return None
@@ -1651,7 +1757,7 @@ class EvoWindow(
         窗口里永远不进这个分支 —— 事件循环自己就把两个 timer 跑完了。
         """
         if self._current in self._stubs:
-            self._swap_in(self._current)
+            self._swap_in(self._current, gen=self._page_gen)
         return self._pages.get(self._current)
 
     # ---------- 主题 ----------
@@ -1667,10 +1773,9 @@ class EvoWindow(
         app = QApplication.instance()
         if app is not None:
             if follow:
-                qt_theme.apply(app, actual)
                 qt_theme.follow_system(app, on_change=self._system_theme_changed)
-            else:
-                qt_theme.apply(app, actual)
+                return
+            qt_theme.apply(app, actual)
         self._apply_actual(actual)
 
     def _apply_actual(self, theme):
@@ -1720,6 +1825,7 @@ class EvoWindow(
     def _system_theme_changed(self, theme):
         """跟随系统时系统变了：换掉模型和侧边栏（样式表跟 QPalette 是 follow_system 自己换的）。"""
         self._theme = theme
+        qt_theme.set_current(theme)
         self._apply_actual(theme)
 
     def toggle_theme(self):
