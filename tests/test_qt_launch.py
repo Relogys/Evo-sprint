@@ -57,9 +57,9 @@ def import_checks():
         out["空的那句"] = lp.import_line("") == L.ERR_IMPORT_EMPTY
         out["空报过了"] = lp.import_status.text() == L.ERR_IMPORT_EMPTY
         got = lp.import_line("+fps_max 144 +cl_showfps 1")
-        out["导入一句"] = got == "已导入 1 项。"
-        out["勾上了"] = lp.picked_ids() == ["showfps"]
-        out["拼出来对"] = lp.command() == "+cl_showfps 1"
+        out["导入一句"] = got == "已导入 2 项。"
+        out["勾上了"] = lp.picked_ids() == ["fps_cap", "showfps"]
+        out["拼出来对"] = lp.command() == "+fps_max 144 +cl_showfps 1"
         out["撤销露出来"] = lp.import_undo.isVisible()
         out["撤销回到空"] = lp._undo_import() == 0 and lp.picked_ids() == []
         out["数字那项"] = lp.import_line("-w 2560 -h 1440 +fps_max 0")[0] == "已"
@@ -185,7 +185,7 @@ def logic_checks():
     out["vote_value 三个"] = [L.vote_value(x) for x in ("1", "-1", "0")] == ["1", "-1", "0"]
     out["vote_value 坏"] = L.vote_value("7") is None
     out["next_vote"] = (L.next_vote("1", "1"), L.next_vote("1", "-1"), L.next_vote("0", "1")) == (0, -1, 1)
-    out["can_vote"] = (L.can_vote(TIPS[0], ME), L.can_vote(TIPS[1], ME)) == (True, False)
+    out["can_vote"] = (L.can_vote(TIPS[0], ME), L.can_vote(TIPS[1], ME)) == (False, True)
     out["can_vote 没登录"] = L.can_vote(TIPS[0], None) is False
     out["can_delete"] = (L.can_delete(TIPS[0], ME), L.can_delete(TIPS[1], ME)) == (True, False)
     out["vote_text"] = L.vote_text(12, 3) == "👍 12  👎 3"
@@ -319,10 +319,10 @@ def cmd_checks():
     row = tips.rows[0]
     out["row0 赞"] = row.up.label.text() == "👍 1"
     out["row0 踩"] = row.down.label.text() == "👎 0"
-    out["row0 能投"] = L.can_vote(TIPS[0], ME) is True
+    out["row0 不能自投"] = L.can_vote(TIPS[0], ME) is False
     out["row0 有删键"] = row.kill is not None
     out["row1 没删键"] = tips.rows[1].kill is None
-    out["row0 能点"] = L.can_vote(TIPS[0], ME) is True
+    out["row1 能投"] = L.can_vote(TIPS[1], ME) is True
     out["再点取消"] = row.vote("1") == 0
     out["换赞"] = row.vote("-1") == -1
     out["tip_id"] = row.tip_id() == 3
@@ -597,15 +597,25 @@ def steam_checks():
     #: 联网问「抄作业」，offscreen 下没网就是**冻在那儿**（`community._call` 是同步 HTTP）。
     #: `import_checks` 那一组也是 `show()`，它没炸是因为它后面 200 次 `processEvents`
     #: 刚好把那一发喂过去了；这一组只 `processEvents()` 20 次就撞上
+    real_presets = L.live_presets
+    real_tips = L.live_tips
     L.live_presets = lambda *a, **k: []
     L.live_tips = lambda *a, **k: []
     try:
         page = qt_tools.ToolsLaunchPage()
         page.resize(1000, 900)
-        for _ in range(20):
+        page.show()
+        import time
+
+        for _ in range(50):
             app.processEvents()
+            if page.page.tips.state.text() == "这一栏现在是空的":
+                break
+            time.sleep(0.01)
     finally:
         L.pick_path = real
+        L.live_presets = real_presets
+        L.live_tips = real_tips
     #: `ToolsLaunchPage.page` 才是 `qt_launch.LaunchPage`（`.tips` / `.cmd` 那一堆在它身上）
     page = page.page
     out["非官方那句 :54"] = page.tips.note.text() == L.TIPS_NOTE
@@ -687,10 +697,103 @@ def steam_checks():
     return out
 
 
+def contract_checks():
+    """A 类 Red-on-base 契约测试：弹窗关闭、占位符展开、投票权限、父对象与撤销清空。"""
+    import launch_options
+    import qt_tools
+    from PySide6.QtWidgets import QDialog
+
+    out = {}
+    entries = list(launch_options.entries())
+
+    # 1. preset_line 与 share_chosen 精确替换 {placeholder} 且不重复拼接后缀
+    p_line, _ = L.preset_line({"items": [{"id": "fps_cap", "values": {"fps": 240}},
+                                         {"id": "res", "values": {"w": 2560, "h": 1440}}]}, entries)
+    out["preset_line 展开占位符无残留"] = p_line == "+fps_max 240 -w 2560 -h 1440"
+    s_line, _ = L.share_chosen([{"id": "fps_cap", "values": {"fps": 180}},
+                                {"id": "res", "values": {"w": 1920, "h": 1080}}], entries)
+    out["share_chosen 展开占位符无残留"] = s_line == "+fps_max 180 -w 1920 -h 1080"
+
+    # 2. can_vote 拒绝作者自投、允许其他已登录用户投票
+    out["can_vote 拒绝作者自投"] = L.can_vote(TIPS[0], ME) is False
+    out["can_vote 允许他人投票"] = L.can_vote(TIPS[1], ME) is True
+
+    # 3. TipsList.mine 必须拥有父控件，不弹出独立顶层窗口
+    tips = L.TipsList(tips=TIPS, me=ME)
+    out["TipsList.mine 有父控件非顶层窗"] = tips.mine.parent() is tips and not tips.mine.isWindow()
+
+    # 4. ShareDialog / TipDialog 取消按钮触发 rejected 并关闭，有效提交触发回调并关闭
+    sd = L.ShareDialog(items=[{"id": "showfps", "values": {}}], signed_in=True, nickname="Tester")
+    sd.show()
+    app.processEvents()
+    sd_rejected = []
+    sd.rejected.connect(lambda: sd_rejected.append(True))
+    sd.cancel.click()
+    app.processEvents()
+    out["ShareDialog 取消触发 rejected 且关窗"] = bool(sd_rejected) and not sd.isVisible()
+
+    sd2 = L.ShareDialog(items=[{"id": "showfps", "values": {}}], signed_in=True, nickname="Tester")
+    sd2.show()
+    app.processEvents()
+    sd2_sent = []
+    sd2.submitted.connect(sd2_sent.append)
+    sd2.go.click()
+    app.processEvents()
+    out["ShareDialog 提交触发回调且关窗"] = (
+        len(sd2_sent) == 1 and not sd2.isVisible() and sd2.result() == QDialog.DialogCode.Accepted
+    )
+
+    td = L.TipDialog(signed_in=True)
+    td.show()
+    app.processEvents()
+    td_rejected = []
+    td.rejected.connect(lambda: td_rejected.append(True))
+    cancel_btn = getattr(td, "cancel", None) or next(
+        (b for b in td.buttons.buttons() if b.text() == "取消"), None
+    )
+    if cancel_btn is not None:
+        cancel_btn.click()
+    app.processEvents()
+    out["TipDialog 取消触发 rejected 且关窗"] = bool(td_rejected) and not td.isVisible()
+
+    td2 = L.TipDialog(signed_in=True)
+    td2.show()
+    app.processEvents()
+    td2_sent = []
+    td2.submitted.connect(td2_sent.append)
+    td2.args.setText("+cl_showfps 1")
+    td2.effect.setText("右上角显示帧数")
+    td2.go.click()
+    app.processEvents()
+    out["TipDialog 提交触发回调且关窗"] = (
+        len(td2_sent) == 1 and not td2.isVisible() and td2.result() == QDialog.DialogCode.Accepted
+    )
+
+    # 5. _undo_import 能清空导入前原本为空的 extra
+    real_pick = L.pick_path
+    real_tips = L.live_tips
+    try:
+        tmp = tempfile.mkdtemp()
+        L.pick_path = lambda: pathlib.Path(tmp) / "launch_pick_undo.json"
+        L.live_tips = lambda *a, **k: []
+        shell = qt_tools.ToolsLaunchPage()
+        lp = shell.page
+        lp.import_line("custom_unrecognized_flag")
+        had_extra = lp.cmd.extra.text() == "custom_unrecognized_flag"
+        lp._undo_import()
+        out["撤销导入清空原为空的 extra"] = had_extra and lp.cmd.extra.text() == ""
+    finally:
+        L.pick_path = real_pick
+        L.live_tips = real_tips
+
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("field_checks", field_checks),
           ("cmd_checks", cmd_checks), ("dialog_checks", dialog_checks),
           ("store_checks", store_checks), ("parse_checks", parse_checks),
-          ("import_checks", import_checks), ("steam_checks", steam_checks))
+          ("import_checks", import_checks), ("steam_checks", steam_checks),
+          ("contract_checks", contract_checks))
 def main():
     good = total = 0
     for name, func in groups:

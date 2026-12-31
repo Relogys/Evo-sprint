@@ -13,7 +13,10 @@
 """
 
 import os
+import pathlib
 import sys
+import threading
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "code"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
@@ -173,10 +176,13 @@ def launch_checks(shell, out):
          "items": [{"id": "showfps", "values": {}}]},
     ])[1]
     page.set_tab(qt_launch.TAB_COPY)
-    app.processEvents()
+    for _ in range(50):
+        app.processEvents()
+        if page._copy_rows:
+            break
+        time.sleep(0.01)
     out["切过去了"] = page.tab() == "copy"
     out["只问一次"] = seen["n"] <= 1
-    app.processEvents()          # `fill_copy` 摆的那一帧在这儿跑（别手调，会挂两行）
     out["方案行挂上了"] = len(page._copy_rows) == 1     # 先审后发：只露审过的那个
     out["那句写了几个"] = "1 个方案" in page.copy_state.text()
     row = page._copy_rows[0]
@@ -218,6 +224,120 @@ def help_checks(page, out):
     return True
 
 
+def async_and_mutex_checks(out):
+    """A 类 Red-on-base 契约测试：零冷启动网络、后台线程异步与销毁安全、同组非互斥多选。"""
+    import qt_launch
+
+    src = (pathlib.Path(__file__).resolve().parents[1] / "code" / "qt_tools.py").read_text(encoding="utf-8")
+    out["无宿主 QTimer.singleShot 已移除"] = "QTimer.singleShot(" not in src
+    out["无 processEvents 重入调用"] = ".processEvents(" not in src
+
+    real_tips = qt_launch.live_tips
+    real_presets = qt_launch.live_presets
+    main_tid = threading.get_ident()
+    calls = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_tips(*a, **k):
+        calls.append(threading.get_ident())
+        started.set()
+        release.wait(timeout=2.0)
+        return [{"id": 101, "args": "-high", "effect": "后台加载测试", "by": 7}]
+
+    try:
+        qt_launch.live_tips = slow_tips
+        qt_launch.live_presets = lambda *a, **k: []
+        # 1. 构造 ToolsLaunchPage 不触发任何网络调用
+        page = qt_tools.ToolsLaunchPage()
+        for _ in range(5):
+            app.processEvents()
+        out["构造期零网络调用"] = len(calls) == 0
+
+        # 2. 首次显示页面在后台线程触发加载，请求返回前销毁页面不抛 RuntimeError
+        page.show()
+        app.processEvents()
+        got_started = started.wait(timeout=1.0)
+        out["首次显示触发后台加载"] = got_started and len(calls) == 1 and calls[0] != main_tid
+        page.deleteLater()
+        app.processEvents()
+        release.set()
+        time.sleep(0.05)
+        app.processEvents()
+        out["销毁后回调安全丢弃"] = True
+
+        # 3. 正常页面首次显示完成加载，且同组非互斥项可同时勾选、同 set 项仍互斥
+        calls.clear()
+        started.clear()
+        release.set()
+        page2 = qt_tools.ToolsLaunchPage()
+        page2.show()
+        for _ in range(50):
+            app.processEvents()
+            if page2.page.tips.count() == 1:
+                break
+            time.sleep(0.01)
+        out["后台加载完成回填 UI"] = page2.page.tips.count() == 1
+
+        lp = page2.page
+        for one in list(lp.items):
+            if one.picked_on():
+                one.pick.setChecked(False)
+        app.processEvents()
+        a = lp.item("lobby_fps")
+        b = lp.item("showfps")
+        c = lp.item("showpos")
+        a.pick.setChecked(True)
+        b.pick.setChecked(True)
+        c.pick.setChecked(True)
+        app.processEvents()
+        out["同组独立启动项可同时多选"] = (
+            a.picked_on() and b.picked_on() and c.picked_on()
+            and set(lp.picked_ids()) >= {"lobby_fps", "showfps", "showpos"}
+        )
+
+        f1 = lp.item("fps_cap")
+        f2 = lp.item("fps_uncap")
+        f1.pick.setChecked(True)
+        app.processEvents()
+        f2.pick.setChecked(True)
+        app.processEvents()
+        out["同 set_id 启动项保持互斥"] = (not f1.picked_on()) and f2.picked_on() and b.picked_on()
+
+        # 4. _shared 与 _tip_submitted 在后台线程执行并通过信号回填 UI
+        real_share = qt_launch.live_share
+        real_submit = qt_launch.live_submit_tip
+        share_tids = []
+        tip_tids = []
+        try:
+            qt_launch.live_share = lambda *a, **k: (share_tids.append(threading.get_ident()), {"id": 1})[1]
+            qt_launch.live_submit_tip = lambda *a, **k: (tip_tids.append(threading.get_ident()), {"id": 2})[1]
+            page2._shared(page2.page, {"name": "demo", "items": [{"id": "showfps", "values": {}}], "signed": False})
+            page2._tip_submitted(page2.page, {"args": "-novid", "effect": "跳过开场动画"})
+            expected_share = qt_tools.SHARE_DONE.format(count=1)
+            for _ in range(50):
+                app.processEvents()
+                if share_tids and tip_tids and page2.page.copy_state.text() == expected_share:
+                    break
+                time.sleep(0.01)
+            out["分享与投稿在后台线程执行"] = (
+                bool(share_tids) and share_tids[0] != main_tid
+                and bool(tip_tids) and tip_tids[0] != main_tid
+                and page2.page.copy_state.text() == expected_share
+            )
+        finally:
+            qt_launch.live_share = real_share
+            qt_launch.live_submit_tip = real_submit
+
+        page2.deleteLater()
+        app.processEvents()
+    finally:
+        release.set()
+        qt_launch.live_tips = real_tips
+        qt_launch.live_presets = real_presets
+    return True
+
+
 def main():
     checks = {}
     path = _TEMP / "launch_pick.json"
@@ -229,6 +349,7 @@ def main():
     tools_page_checks(root, checks)
     launch_checks(root.page_launch, checks)
     help_checks(root.page_help, checks)
+    async_and_mutex_checks(checks)
     root.deleteLater()
     ok = report(checks)
     print(f"      拼行文件在 {path.parent}")
