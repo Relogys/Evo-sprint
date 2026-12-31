@@ -394,6 +394,7 @@ def chrome_checks(conn):
 
     def send(message, x, y):
         msg = ctypes.wintypes.MSG()
+        msg.hWnd = int(win.winId())
         msg.message = message
         msg.lParam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
         ctypes.memmove(raw, ctypes.byref(msg), ctypes.sizeof(msg))

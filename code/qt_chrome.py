@@ -26,7 +26,8 @@ import logging
 import os
 import sys
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QSize, Qt
+import shiboken6
+from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QSize, Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QToolButton, QWidget
 
 import qt_theme
@@ -138,6 +139,8 @@ class TitleBar(QWidget):
         self.max_btn.clicked.connect(self.toggle_maximize)
         self.close_btn.clicked.connect(self._close)
         self.set_theme(qt_theme.DEFAULT_THEME)
+        if window is not None:
+            window.installEventFilter(self)
 
     def _button(self, object_name, tip):
         btn = QToolButton(self)
@@ -192,6 +195,12 @@ class TitleBar(QWidget):
         if event.type() == event.Type.WindowStateChange and self._window is not None:
             self.set_maximized(self._window.isMaximized())
 
+    def eventFilter(self, watched, event):
+        if watched is self._window and event.type() == QEvent.Type.WindowStateChange:
+            if shiboken6.isValid(self._window):
+                self.set_maximized(self._window.isMaximized())
+        return super().eventFilter(watched, event)
+
 
 def hit_at(win, x, y):
     """窗口里一个点（相对左上角的逻辑坐标）该算哪块命中区。
@@ -239,19 +248,29 @@ class NcHitFilter(QAbstractNativeEventFilter):
         self._window = window
 
     def nativeEventFilter(self, eventType, message):
+        win = self._window
+        if win is None or not shiboken6.isValid(win):
+            return False, 0
         if eventType != b"windows_generic_MSG":
             return False, 0
         msg = ctypes.wintypes.MSG.from_address(int(message))
         if msg.message != WM_NCHITTEST:
             return False, 0
-        win = self._window
         if not win.isVisible() or win.isMinimized():
+            return False, 0
+        hwnd = int(msg.hWnd) if msg.hWnd else 0
+        if hwnd != int(win.winId()):
             return False, 0
         packed_x, packed_y = msg.lParam & 0xFFFF, (msg.lParam >> 16) & 0xFFFF
         x = packed_x - 65536 if packed_x > 32767 else packed_x  # 副屏在左边或上面时是负数
         y = packed_y - 65536 if packed_y > 32767 else packed_y
+        dpr = float(win.devicePixelRatio() or 1.0)
+        if dpr <= 0:
+            dpr = 1.0
         geo = win.frameGeometry()
-        return True, hit_at(win, x - geo.x(), y - geo.y())
+        rel_x = int(round(x / dpr)) - geo.x()
+        rel_y = int(round(y / dpr)) - geo.y()
+        return True, hit_at(win, rel_x, rel_y)
 
 
 def round_corners(widget, rounded=True):
@@ -277,12 +296,31 @@ def install(window):
     from PySide6.QtWidgets import QApplication
 
     window.setWindowFlags(window.windowFlags() | Qt.WindowType.FramelessWindowHint)
+    old_bar = getattr(window, "titlebar", None)
+    if old_bar is not None and shiboken6.isValid(old_bar):
+        window.removeEventFilter(old_bar)
     titlebar = TitleBar(window)
     window.titlebar = titlebar
     window.setMenuWidget(titlebar)
     app = QApplication.instance()
+    old_filter = getattr(window, "_nc_hit_filter", None)
+    if old_filter is not None:
+        old_filter._window = None
+        if app is not None:
+            app.removeNativeEventFilter(old_filter)
+    window._nc_hit_filter = None
     if app is not None:
-        app.installNativeEventFilter(NcHitFilter(window))
+        filt = NcHitFilter(window)
+        window._nc_hit_filter = filt
+        app.installNativeEventFilter(filt)
+
+        def _uninstall(_obj=None, _filt=filt):
+            _filt._window = None
+            cur_app = QApplication.instance()
+            if cur_app is not None:
+                cur_app.removeNativeEventFilter(_filt)
+
+        window.destroyed.connect(_uninstall)
     return titlebar
 
 
