@@ -422,9 +422,141 @@ def tab_cycle_checks():
     return out
 
 
+def wiring_checks():
+    """切分类保持全量计数、清空弹窗显示总条数并确认后关闭、站内链接路由到 win.show_page。"""
+    from unittest.mock import patch  # noqa: PLC0415
+
+    from PySide6.QtCore import QTimer  # noqa: PLC0415
+    from PySide6.QtGui import QDesktopServices  # noqa: PLC0415
+
+    import messages  # noqa: PLC0415
+
+    class _FakeSidebar:
+        def __init__(self):
+            self.unread = []
+
+        def set_unread(self, count):
+            self.unread.append(int(count))
+
+    class _FakeWin:
+        def __init__(self, page, with_show_page=True):
+            self._messages_page = page
+            self.sidebar = _FakeSidebar()
+            self.shown = []
+            if with_show_page:
+                self.show_page = self._show_page
+
+        def _show_page(self, key, open_id=None):
+            self.shown.append((key, open_id))
+            return True
+
+    out = {}
+    messages.clear()
+    messages.add("notice", "公告一", "正文一", link="https://evotracker.cn/log", key="w:1")
+    messages.add("live", "主播开播", "", link="/esports", key="w:2")
+    messages.add("update", "新版本", "", link="/settings", key="w:3")
+    messages.add("pc", "显存提醒", "", link="/recordings?open=42", key="w:4")
+
+    page = M.MessagesPage()
+    win = _FakeWin(page)
+    M.open_messages(win)
+
+    # 1 切分类后其余标签计数维持全量值 不归零
+    page.tabs["notice"].click()
+    app.processEvents()
+    out["切 notice 仅展示公告行"] = page.count() == 1 and page.rows[0].one()["kind"] == "notice"
+    out["切 notice 其余标签计数不归零"] = [b.text() for b in page.tabs.values()] == [
+        "全部 4", "公告 1", "开播 1", "新版本 1", "电脑 1"
+    ]
+    page.tabs["live"].click()
+    app.processEvents()
+    out["切 live 其余标签计数不归零"] = [b.text() for b in page.tabs.values()] == [
+        "全部 4", "公告 1", "开播 1", "新版本 1", "电脑 1"
+    ]
+    # 向后兼容 未显式传 counts 时回退按 rows 计算
+    out["page_data 缺省 counts 向后兼容"] = M.page_data(ROWS[:1], "notice", 4)["counts"]["notice"] == 1
+    compat_page = M.MessagesPage()
+    compat_page.set_rows(ROWS[:1], total=4)
+    out["set_rows 缺省 counts 向后兼容"] = compat_page.tabs["notice"].text() == "公告 1"
+
+    # 2 站内路径走 win.show_page 不调用 QDesktopServices.openUrl 外部链接照旧外跳
+    page.tabs[""].click()
+    app.processEvents()
+    opened_external = []
+    with patch.object(QDesktopServices, "openUrl", side_effect=lambda u: opened_external.append(u.toString()) or True):
+        by_kind = {item.one()["kind"]: item for item in page.rows}
+        by_kind["update"].go.click()
+        app.processEvents()
+        out["/settings 路由到 settings.page 且不外跳"] = (
+            bool(win.shown) and win.shown[-1] == ("settings.page", None) and opened_external == []
+        )
+        by_kind = {item.one()["kind"]: item for item in page.rows}
+        by_kind["live"].go.click()
+        app.processEvents()
+        out["/esports 路由到 esports.page 且不外跳"] = (
+            bool(win.shown) and win.shown[-1] == ("esports.page", None) and opened_external == []
+        )
+        by_kind = {item.one()["kind"]: item for item in page.rows}
+        by_kind["pc"].go.click()
+        app.processEvents()
+        out["/recordings?open=42 解析 open_id 并路由"] = (
+            bool(win.shown) and win.shown[-1] == ("recordings.page", "42") and opened_external == []
+        )
+        # 带锚点与根路径与未知路径边界
+        page.opened_link.emit({"id": 999, "link": "/settings#h-video"})
+        app.processEvents()
+        out["/settings#h-video 路由到 settings.page"] = (
+            bool(win.shown) and win.shown[-1] == ("settings.page", None) and opened_external == []
+        )
+        page.opened_link.emit({"id": 998, "link": "/"})
+        app.processEvents()
+        out["根路径 / 路由到 overview"] = bool(win.shown) and win.shown[-1] == ("overview", None) and opened_external == []
+        before_len = len(win.shown)
+        page.opened_link.emit({"id": 997, "link": "/unknown-route"})
+        app.processEvents()
+        out["未知站内路径安全跳过不外跳"] = len(win.shown) == before_len and opened_external == []
+        # 外部链接继续走 QDesktopServices.openUrl
+        by_kind = {item.one()["kind"]: item for item in page.rows}
+        by_kind["notice"].go.click()
+        app.processEvents()
+        out["外部 https 链接走 QDesktopServices.openUrl"] = opened_external == ["https://evotracker.cn/log"]
+
+        # win 无 show_page 方法时安全跳过不抛异常
+        bare_page = M.MessagesPage()
+        bare_win = _FakeWin(bare_page, with_show_page=False)
+        M.open_messages(bare_win)
+        bare_page.opened_link.emit({"id": 996, "link": "/settings"})
+        app.processEvents()
+        out["win 无 show_page 时安全跳过"] = opened_external == ["https://evotracker.cn/log"]
+
+    # 3 ClearDialog 显示真实总条数且 confirm() 后自动关闭模态框
+    dialog_state = {"desc": "", "closed_by_confirm": False}
+
+    def _drive_dialog():
+        dlg = next((w for w in app.topLevelWidgets() if isinstance(w, M.ClearDialog) and w.isVisible()), None)
+        if dlg is None:
+            return
+        dialog_state["desc"] = dlg.desc.text()
+        dlg.ok_button.click()
+        if not dlg.isVisible() and dlg.result() == M.QDialog.DialogCode.Accepted:
+            dialog_state["closed_by_confirm"] = True
+        else:
+            dlg.reject()
+
+    QTimer.singleShot(0, _drive_dialog)
+    page.clear_button.click()
+    app.processEvents()
+    out["ClearDialog 显示真实待清空条数"] = dialog_state["desc"] == "4 条消息都会删掉，不能恢复"
+    out["ClearDialog confirm 后关闭模态弹窗"] = dialog_state["closed_by_confirm"] is True
+    out["清空后消息列表归空且未读归零"] = page.count() == 0 and win.sidebar.unread[-1] == 0
+
+    messages.clear()
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("icon_checks", icon_checks),
           ("item_checks", item_checks), ("page_checks", page_checks), ("layout_checks", layout_checks),
-          ("px_checks", px_checks), ("tab_cycle_checks", tab_cycle_checks))
+          ("px_checks", px_checks), ("tab_cycle_checks", tab_cycle_checks), ("wiring_checks", wiring_checks))
 def main():
     good = total = 0
     for name, func in groups:
