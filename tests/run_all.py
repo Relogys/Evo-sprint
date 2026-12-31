@@ -210,6 +210,7 @@ TESTS["禁用面光标回落 qt_cursor（过滤器 6 / 真控件 2 / 装配不�
 #: `run_all` 永远跑不到它，`tools/qt_bgcheck.py` 的元测试（TESTS 表 + 真值 + 全仓退出码闸）
 #: 直接红「没有一组回退出码　犯的是谁 test_sqlite_connections.py」。补上
 TESTS["SQLite 连接关闭与 10 秒超时契约（初始化失败和只读查询不泄漏句柄、所有入口显式传 >= 10s）"] = "test_sqlite_connections"
+TESTS["Qt 主题与样式表（QSS 无非法注释截断、导航伪状态、follow_system 解绑与销毁安全、2x 图标逻辑坐标）"] = "test_qt_theme"
 
 
 CORE_MODEL_MODULES = frozenset({
