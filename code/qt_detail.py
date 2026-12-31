@@ -221,10 +221,8 @@ class MatchDetail(_Themed, QWidget):
         mates_box = QVBoxLayout(mates_host)
         mates_box.setContentsMargins(0, 0, 0, 0)
         mates_box.setSpacing(4)
-        #: ⚠ 第 229 轮：`esports_watch.html:117` 那个 `#watch-mates` 是 `hidden`
-        #: （没同队时整个不显示）——壳里 mates_host 初始也收起来，`_fill_mates`
-        #: 有人才露
-        mates_host.setVisible(False)
+        # 空队友时展示空状态提示行 外层容器保持可见
+        self._mates_host = mates_host
         self.mates_box = mates_box
         right.addWidget(mates_host)
         self.grid = QGridLayout()
@@ -438,9 +436,8 @@ class MatchDetail(_Themed, QWidget):
         if view["has_evidence"]:
             self._show_shot()
         else:
-            self.evidence.clear()
-            self.evidence.setText("没有截图：这一局没进总结页（识别完、确认过就不留截图），"
-                                  "或者截图在以前的版本里识别完删掉了，或者存截图时出错了（比如磁盘满了）")
+            self._clear_shot("没有截图：这一局没进总结页（识别完、确认过就不留截图），"
+                             "或者截图在以前的版本里识别完删掉了，或者存截图时出错了（比如磁盘满了）")
         self.note.setText(view.get("review_note") or "")
         self.note.setVisible(bool(view.get("review_note")))
         self.info.setText(_info_text(view, map_from_rotation))
@@ -463,6 +460,17 @@ class MatchDetail(_Themed, QWidget):
         widget.style().unpolish(widget)
         widget.style().polish(widget)
 
+    def _clear_shot(self, text):
+        """清理截图预览与旧对局残留点击交互并展示提示文案。"""
+        self.evidence.clear()
+        self.evidence.setText(text)
+        # 弹出实例覆盖以恢复默认 QLabel mousePressEvent 绑定
+        self.evidence.__dict__.pop("mousePressEvent", None)
+        self.evidence.setToolTip("")
+        self.evidence.setAccessibleName("")
+        self.evidence.setProperty("_evo_hand_cursor", None)
+        self.evidence.unsetCursor()
+
     def _show_shot(self):
         """识别截图（网页那边是 /evidence/<id> 一张图）。文件不在（挪走了、磁盘满）就当没有。"""
         from paths import data_absolute
@@ -471,8 +479,7 @@ class MatchDetail(_Themed, QWidget):
         path = data_absolute(row["evidence_path"]) if row is not None else None
         shot = QPixmap(str(path)) if path else QPixmap()
         if shot.isNull():
-            self.evidence.clear()
-            self.evidence.setText("截图登记着，但文件打不开（可能挪走了）")
+            self._clear_shot("截图登记着，但文件打不开（可能挪走了）")
             return
         #: `:187` 那个 `<img alt="第 N 号对局的总结页截图">`
         self.evidence.setAccessibleName(f"第 {self._id} 号对局的总结页截图")
@@ -502,10 +509,7 @@ class MatchDetail(_Themed, QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
-        #: ⚠ 第 229 轮：有同队才露（网页 `#watch-mates` 那组 hidden 切换）
-        for item in self.card.findChildren(QWidget):
-            if item.objectName() == "evoDetailMatesGroup":
-                item.setVisible(bool(self._mates))
+        self._mates_host.setVisible(True)
         lines = [MateLine(self.card) for _ in self._mates]
         for line, mate in zip(lines, self._mates):
             line.set_mate(mate)
@@ -567,8 +571,9 @@ class MatchDetail(_Themed, QWidget):
         deleted = screenshots.discard(self._conn, row)  # 确认过了，截图不再需要（原则 2）
         if deleted:
             fields["evidence_path"] = None
+        # 先基于旧 player_name 同步 account_id 再写库避免读到新值早退
+        _touch_account(self._conn, self._id, fields.get("player_name"))
         storage.update_match(self._conn, self._id, fields)
-        _touch_account(self._conn, self._id, values.get("player_name") or "")
         self.status.setText("")  # 上一次报错的那句清了（存成功）
         self.saved.emit()
 
@@ -603,9 +608,23 @@ class MatchDetail(_Themed, QWidget):
             webbrowser.open(f"http://127.0.0.1:{panel_port()}/recordings/{self._video_id}")
 
     def _toggle_favorite(self):
-        """收藏这一局（网页那边 POST /matches/<id>/favorite）。有录像时那个「保留录像收藏吗」的弹窗第 11 轮叠。"""
+        """收藏这一局（网页那边 POST /matches/<id>/favorite）。"""
         on = 0 if self.fav_btn.text() == "已收藏" else 1
-        toggle_favorite(self._conn, self._id, on)
+        result = toggle_favorite(self._conn, self._id, on)
+        if "confirm" in result:
+            answer = QMessageBox.question(
+                self, "取消战绩收藏",
+                "取消战绩收藏后，是否保留关联录像的收藏？\n"
+                "选择「是」保留录像收藏，选择「否」同时取消录像收藏，选择「取消」保持原状。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes)
+            if answer == QMessageBox.StandardButton.Yes:
+                choice = "keep"
+            elif answer == QMessageBox.StandardButton.No:
+                choice = "remove"
+            else:
+                return
+            finish_favorite(self._conn, self._id, on, choice, result["confirm"])
         self.fav_btn.setText("已收藏" if on else "收藏这一局")
         self.favorite_toggled.emit(on)
 
@@ -736,10 +755,13 @@ def _touch_account(conn, match_id, player_name):
     ⚠ 第 147 轮：名字清空那一路网页是显式 `account_id = None`；壳里原来直接拿 None 去
     `same_name()` → `name_key(None).split()` 当场 AttributeError。"""
     row = storage.get_match(conn, match_id)
-    if row is None or player_name == row["player_name"]:
+    if row is None:
         return
     if not player_name:
-        storage.update_match(conn, match_id, {"account_id": None})
+        if row["account_id"] is not None:
+            storage.update_match(conn, match_id, {"account_id": None})
+        return
+    if player_name == row["player_name"]:
         return
     matched = {a["id"] for a in storage.accounts(conn) if any(storage.same_name(n, player_name) for n in a["names"])}
     if row["account_id"] in matched:
