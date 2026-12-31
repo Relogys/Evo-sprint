@@ -221,6 +221,10 @@ def widget_checks():
         second.form.cell("top5").approx_tip() == "游戏里只写了约数（如 2.82K）"
     out["没约的那格没有"] = second.form.cell("games").approx() is False
     out["约读屏念约数"] = second.form.cell("top5").tag.accessibleName() == "约数"
+    out["约徽章有可见文字和提示"] = (
+        second.form.cell("top5").tag.text() == S.APPROX_TAG
+        and second.form.cell("top5").tag.toolTip() == S.APPROX_TIP
+    )
 
     # --- `:83-155` 历史赛季那张表 ---
     table = page.table()
@@ -244,6 +248,11 @@ def widget_checks():
     fire(table._toggles[saved_id])
     app.processEvents()
     out["再点收起"] = page.opened() is None and page.saved.detail() is None and table.rowCount() == 1
+    table.set_rows(page.data()["shown"], opened=999999)
+    out["opened 不在当前行时不增空白尾行"] = (
+        table.rowCount() == len(page.data()["shown"]) and table.detail_row() is None
+    )
+    table.set_rows(page.data()["shown"], opened=None)
 
     # --- 保存 / 删除（`:181-220`）---
     values = detail.values()

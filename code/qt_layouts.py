@@ -35,7 +35,7 @@ class _Item(QLayoutItem):
         return None
 
     def isEmpty(self):
-        return False
+        return self._w is None or self._w.isHidden()
 
     def geometry(self):
         return self._w.geometry()
@@ -56,11 +56,11 @@ class _Item(QLayoutItem):
         low = self._w.minimumSize()
         return QSize(max(hint.width(), low.width()), max(hint.height(), low.height()))
 
-    def expandingDirection(self):
-        return QLayout.ExpandingDirection.Vertical
+    def expandingDirections(self):
+        return Qt.Orientation(0)
 
     def alignment(self):
-        return Qt.Alignment()
+        return Qt.AlignmentFlag(0)
 
     def setAlignment(self, _a):
         pass
@@ -117,10 +117,17 @@ class WrapBox(QLayout):
         return self._items[index] if 0 <= index < len(self._items) else None
 
     def takeAt(self, index):
-        return self._items.pop(index) if 0 <= index < len(self._items) else None
+        if not (0 <= index < len(self._items)):
+            return None
+        item = self._items.pop(index)
+        widget = item.widget()
+        if widget is not None and widget in self._right:
+            self._right.remove(widget)
+        self.invalidate()
+        return item
 
-    def expandingDirection(self):
-        return QLayout.ExpandingDirection.Horizontal
+    def expandingDirections(self):
+        return Qt.Orientation.Horizontal
 
     def hasHeightForWidth(self):
         return True
@@ -140,6 +147,7 @@ class WrapBox(QLayout):
         return self.minimumSize()
 
     def setGeometry(self, rect):
+        super().setGeometry(rect)
         self._place(rect.width(), True, rect)
 
     def push_right(self, widget):
@@ -164,26 +172,31 @@ class WrapBox(QLayout):
         那一行只有它和 `refresh`，右边界就是它自己的自然位置，等于没靠右。
         """
         m = self.contentsMargins()
-        left_edge = m.left()
+        origin_x = rect.x() if rect is not None else 0
+        origin_y = rect.y() if rect is not None else 0
+        left_edge = origin_x + m.left()
+        top_edge = origin_y + m.top()
         usable = max(1, width - m.left() - m.right())
         right_w = [0.0]
         seq = []
+        right_items = []
         for item in self._items:
+            if item.isEmpty():
+                continue
             widget = item.widget()
             if widget is not None and widget in self._right:
+                right_items.append(item)
                 right_w[0] += item.sizeHint().width() + self._spacing
                 continue
             seq.append(item)
         right_w[0] = max(0.0, right_w[0] - self._spacing)
-        seq += [it for it in self._items
-                if it.widget() is not None and it.widget() in self._right]
 
         #: 每一行记下**自己那一行的 y**（`[y, [(item, x, hint), …]]`）。第一版只记了项、
         #: 最后统一用循环结束时的 `y` 画 —— 每一行都画在同一高度上，真窗口里
         #: 三个勾选框和「全部账号」「全部赛季」互相压着（第 88 轮抓图抓出来的）
-        rows = [[m.top(), []]]
-        x, y, line_h = left_edge, m.top(), 0
-        for item in seq[:-len(self._right)] if self._right else seq:
+        rows = [[top_edge, []]]
+        x, y, line_h = left_edge, top_edge, 0
+        for item in seq:
             hint = item.sizeHint()
             if x > left_edge and x + hint.width() > usable + left_edge:
                 y += line_h + self._spacing
@@ -193,17 +206,16 @@ class WrapBox(QLayout):
             rows[-1][1].append((item, x, hint))
             x += hint.width() + self._spacing
             line_h = max(line_h, hint.height())
-        if self._right:
-            tail = seq[-len(self._right):]
+        if right_items:
             row = rows[-1][1]
             end = (row[-1][1] + row[-1][2].width()) if row else left_edge
-            if not (row and end + self._spacing + right_w[0] <= left_edge + usable):
+            if row and end + self._spacing + right_w[0] > left_edge + usable:
                 y += line_h + self._spacing
                 line_h = 0
                 rows.append([y, []])
             # 从右边界往左摆：`right_w` 是第一趟拿的 sizeHint 估的，真摆的时候用每一项自己的
             at = left_edge + usable
-            for item in reversed(tail):
+            for item in reversed(right_items):
                 hint = item.sizeHint()
                 at -= hint.width()
                 rows[-1][1].append((item, at, hint))
@@ -216,11 +228,17 @@ class WrapBox(QLayout):
             tall = max(hint.height() for _i, _x, hint in row)
             for item, at, hint in row:
                 widget = item.widget()
-                top = row_y + (tall - hint.height() if self._align == "bottom" else 0)
+                if self._align == "bottom":
+                    offset = tall - hint.height()
+                elif self._align == "middle":
+                    offset = (tall - hint.height()) // 2
+                else:
+                    offset = 0
+                top = row_y + offset
                 if do_set and widget is not None:
                     widget.move(int(at), int(top))
                     widget.resize(hint)
-        height = y + line_h + m.bottom()
+        height = (y - origin_y) + line_h + m.bottom()
         if do_set and rect is not None:
             rect.setHeight(height)
         return None, height

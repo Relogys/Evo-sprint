@@ -264,6 +264,8 @@ class ApproxTag(_Themed, QLabel):
                                          #  顺着落到 `QLabel.__init__`）
         self._tip = tip
         self._text = text
+        self.setText(text)
+        self.setToolTip(tip)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(f"{text}数")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -667,7 +669,8 @@ class SeasonTable(QTableWidget):
         columns = len(HEADERS)
         self.setColumnCount(columns)
         self.setHorizontalHeaderLabels(list(HEADERS))
-        self.setRowCount(len(rows) + (1 if opened is not None else 0))
+        has_opened = opened is not None and any(row.get("id") == opened for row in rows)
+        self.setRowCount(len(rows) + (1 if has_opened else 0))
         right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         # ⚠ `setBackground` 要的是 `QBrush` / `QColor`，不是 `qt_theme.colors()` 那个 `#RRGGBB` 字符串

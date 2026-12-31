@@ -220,6 +220,10 @@ def card_checks():
     out["空那句是那句"] = card.empty.text() == E.EMPTY_TEXTS["legends"]
     card.set_view(VIEW)
     out["换回来台上有"] = card.podium is not None
+    out["有数据时更多可见"] = not card.more.isHidden()
+    card.set_view({**VIEW, "legends": []})
+    out["从有数据切空态时隐藏旧更多按钮"] = card.more.isHidden()
+    card.set_view(VIEW)
     card2 = E.RowsCard(None, "weapons")
     card2.resize(680, 200)
     card2.show()
@@ -227,7 +231,12 @@ def card_checks():
     card2.set_view(VIEW)
     out["武器卡没台"] = card2.podium is None
     out["武器卡四行"] = len(getattr(card2, "rows", [])) == 3  # 超三个截 peek（第 35 条坑的孪生）
-    out["武器卡更多也藏"] = card2.more.isHidden()
+    out["武器卡超三把时显示查看全部"] = (not card2.more.isHidden()) and "4 把武器" in card2.more.text()
+    card2.set_view({**VIEW, "weapons": VIEW["weapons"][:3]})
+    out["武器卡不超三把时更多藏"] = card2.more.isHidden()
+    card2.set_view(VIEW)
+    card2.set_view({**VIEW, "weapons": []})
+    out["武器卡切空态隐藏旧更多按钮"] = card2.more.isHidden()
     you = E.YouCard(None)
     you.resize(680, 220)
     you.show()
@@ -329,12 +338,17 @@ def page_checks():
     page.set_filters({"range": "all", "mode": "", "tier": "diamond"})
     out["filters 给了"] = page.filters()["tier"] == "diamond"
     out["data 给了"] = page.data() is VIEW
-    empty = E.EveryonePage(data={})
+    empty = E.EveryonePage(data=E.locked_view())
     empty.resize(780, 520)
     empty.show()
     app.processEvents()
-    out["空的 → 锁住"] = empty.locked_shown() is True
-    out["空的 → 索引 0"] = empty.pages.currentIndex() == 0
+    out["锁定数据 → 锁住"] = empty.locked_shown() is True
+    out["锁定数据 → 索引 0"] = empty.pages.currentIndex() == 0
+    unlocked_empty = E.EveryonePage(data={**VIEW, "legends": [], "combos": [], "weapons": []})
+    unlocked_empty.resize(780, 520)
+    unlocked_empty.show()
+    app.processEvents()
+    out["已解锁空筛选不跳锁定页"] = unlocked_empty.locked_shown() is False and unlocked_empty.pages.currentIndex() == 1
     out["七条灰块"] = len(empty.locked.ghosts) == 7
     out["灰块那些宽"] = empty.locked.ghost_widths() == list(E.GHOST_ROWS)  # GHOST_ROWS 是 tuple
     asked = []
