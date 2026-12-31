@@ -23,6 +23,7 @@ os.environ.setdefault("EVO_DATA_DIR", os.path.join(os.environ.get("TEMP", "."), 
 
 from fake_game import _TEMP, report  # noqa: E402  必须在项目代码之前
 
+import shiboken6  # noqa: E402
 from PySide6.QtCore import QPoint, QRect  # noqa: E402
 from PySide6.QtGui import QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFrame, QLabel  # noqa: E402
@@ -191,14 +192,14 @@ def manual_checks(page, out):
     out["表情动作归到主题包"] = page.table.item(0, 1).text().startswith(THEME)
     out["传家宝标记带上了"] = "传家宝碎片" in page.table.item(0, 1).text()
     out["状态是已确认"] = page.table.item(0, 4).text() == "已确认"
-    out["对话框自己关了"] = not dialog.isVisible()
+    out["对话框自己关了"] = (not shiboken6.isValid(dialog)) or (not dialog.isVisible())
     # 数量填不进 0（spin 的范围就是 1–999）
     dialog2 = page.open_manual()
     dialog2.qty.setValue(0)
     out["填 0 被夹回 1"] = dialog2.qty.value() == 1
     dialog2.cancel.click()
     app.processEvents()
-    out["取消也关"] = not dialog2.isVisible()
+    out["取消也关"] = (not shiboken6.isValid(dialog2)) or (not dialog2.isVisible())
     return True
 
 
@@ -633,6 +634,133 @@ def px_checks(checks):
     checks["火花卡 余下轨道 border"] = border > 400
 
 
+def lifecycle_bulk_pixmap_checks(checks):
+    """开箱弹窗生命周期、审核关闭刷新、批量自定义箱型与空截图清理契约。"""
+    from PySide6.QtCore import Qt  # noqa: PLC0415
+    from PySide6.QtGui import QColor  # noqa: PLC0415
+
+    work = fresh(_TEMP / "qt-packs-lifecycle.db")
+    page = qt_packs.PacksPage(work)
+    page.resize(1280, 900)
+    page.show()
+    app.processEvents()
+
+    # 1. ManualDialog 窗口属性与重开防泄漏
+    m1 = page.open_manual()
+    app.processEvents()
+    checks["ManualDialog 带 Dialog 标志与 WA_DeleteOnClose"] = (
+        bool(m1.windowFlags() & Qt.WindowType.Dialog)
+        and m1.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
+    m2 = page.open_manual()
+    app.processEvents()
+    checks["重开 ManualDialog 会关闭并销毁旧弹窗"] = (
+        m1 is not m2 and not shiboken6.isValid(m1) and shiboken6.isValid(m2) and page._dialog is m2)
+    m2.close()
+    app.processEvents()
+    checks["ManualDialog 关闭后释放引用"] = not shiboken6.isValid(m2) and page._dialog is None
+
+    # 2. ReviewDialog 窗口属性、重开防泄漏、单次 closed 与 reload 刷新
+    reloads = []
+    orig_reload = page.reload
+
+    def _counted_reload(*args, **kwargs):
+        reloads.append(1)
+        return orig_reload(*args, **kwargs)
+
+    page.reload = _counted_reload
+    try:
+        r1 = page.open_review()
+        app.processEvents()
+        checks["ReviewDialog 带 Dialog 标志与 WA_DeleteOnClose"] = (
+            bool(r1.windowFlags() & Qt.WindowType.Dialog)
+            and r1.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
+        r2 = page.open_review()
+        app.processEvents()
+        checks["重开 ReviewDialog 会关闭并销毁旧弹窗"] = (
+            r1 is not r2 and not shiboken6.isValid(r1) and shiboken6.isValid(r2) and page._review is r2)
+
+        # 3. 批量自定义活动箱写入与空白/未选拦截
+        custom_idx = r2.bulk_type.findData(qt_packs.CUSTOM)
+        checks["批量栏有自定义活动箱选项"] = custom_idx >= 0
+        # 未选箱型（__unset__）仍应被拦截
+        r2.bulk_type.setCurrentIndex(0)
+        r2.all_box.setChecked(False)
+        before_cnt = r2.count()
+        r2._bulk()
+        checks["批量未选箱型被拦截"] = r2.count() == before_cnt and "请选择箱型" in r2.err.text()
+        # 选自定义但输入框为空白时拦截
+        r2.bulk_type.setCurrentIndex(custom_idx)
+        r2.bulk_custom.setText("   ")
+        r2._bulk()
+        checks["批量自定义空白被拦截"] = r2.count() == before_cnt and "请选择箱型" in r2.err.text()
+        # 选自定义并填写名称时落库用户输入文本
+        target_id = r2.current()["batch_id"]
+        r2.bulk_custom.setText("  周年活动箱  ")
+        r2._bulk()
+        app.processEvents()
+        saved_row = pack_storage.get_pack_batch(work, target_id)
+        checks["批量自定义落库用户输入文本"] = (
+            saved_row is not None and saved_row["status"] == "confirmed"
+            and saved_row["pack_type"] == "周年活动箱")
+
+        # 4. 审核关闭（含连续调用 _close/close）仅触发一次 closed 与 reload 且清空 _review
+        closed_hits = []
+        r2.closed.connect(lambda: closed_hits.append(1))
+        reloads.clear()
+        r2._close()
+        r2.close()
+        app.processEvents()
+        checks["ReviewDialog 关闭仅触发一次 closed 与 reload"] = len(closed_hits) == 1 and len(reloads) == 1
+        checks["ReviewDialog 关闭后销毁并清空 _review"] = not shiboken6.isValid(r2) and page._review is None
+
+        # 5. 无截图批次切换清空旧 QPixmap 并恢复占位文字
+        sample_pix = QPixmap(120, 90)
+        sample_pix.fill(QColor("#336699"))
+        orig_shot_pixmap = qt_packs.shot_pixmap
+        qt_packs.shot_pixmap = lambda path, size=(180, 120): sample_pix if path == "has_shot" else None
+        try:
+            page.table.row_opened.emit(0)
+            app.processEvents()
+            page.detail.set_batch({"batch_id": 1, "status": "pending", "quantity": 2, "pack_type": THEME,
+                                   "qty_shot": "has_shot", "reward_shot": "has_shot"})
+            has_detail_pix = not page.detail.shots["qty"].pixmap().isNull()
+            page.detail.set_batch({"batch_id": 2, "status": "pending", "quantity": 3, "pack_type": THEME,
+                                   "qty_shot": None, "reward_shot": None})
+            checks["PackDetail 切无图批次清空旧 QPixmap"] = (
+                has_detail_pix
+                and page.detail.shots["qty"].pixmap().isNull()
+                and page.detail.shots["reward"].pixmap().isNull()
+                and "暂无数量截图" in page.detail.shots["qty"].text()
+                and "暂无奖励截图" in page.detail.shots["reward"].text())
+
+            r3 = page.open_review()
+            r3.load([
+                {"batch_id": 101, "recorded_at": "2026-12-01 10:00", "player_name": "", "quantity": 2,
+                 "pack_type": THEME, "reason": "", "heirloom": False,
+                 "qty_shot": "has_shot", "reward_shot": "has_shot"},
+                {"batch_id": 102, "recorded_at": "2026-12-01 10:05", "player_name": "", "quantity": 1,
+                 "pack_type": THEME, "reason": "", "heirloom": False,
+                 "qty_shot": None, "reward_shot": None},
+            ])
+            has_review_pix = not r3.thumbs["qty"].pixmap().isNull()
+            r3.go(1)
+            checks["ReviewDialog 切无图批次清空旧 QPixmap"] = (
+                has_review_pix
+                and r3.thumbs["qty"].pixmap().isNull()
+                and r3.thumbs["reward"].pixmap().isNull()
+                and "暂无数量截图" in r3.thumbs["qty"].text()
+                and "暂无奖励截图" in r3.thumbs["reward"].text())
+            r3.close()
+            app.processEvents()
+        finally:
+            qt_packs.shot_pixmap = orig_shot_pixmap
+    finally:
+        page.reload = orig_reload
+    page.close()
+    app.processEvents()
+    return checks
+
+
 def main():
     checks = {}
     conn = fresh(_TEMP / "qt-packs.db")
@@ -652,6 +780,7 @@ def main():
     shot_checks(conn, checks)
     banner_checks(conn, checks)
     px_checks(checks)
+    lifecycle_bulk_pixmap_checks(checks)
     report(checks)
     return True
 
