@@ -864,7 +864,6 @@ class SideBlocks(_Themed, QFrame):
         #: 读屏念「会弹出菜单」。壳里 clicked→asked_account 对偶**弹出**，但
         #: haspopup 是**读屏态**——补 accessibleDescription
         self.account.setAccessibleDescription("会弹出菜单")
-        self.account.clicked.connect(self.asked_account.emit)
         row = QHBoxLayout(self.account)
         row.setContentsMargins(4, 3, 4, 3)
         row.setSpacing(6)
@@ -1051,8 +1050,7 @@ class SideBlocks(_Themed, QFrame):
     def _open_menu(self):
         """弹在账户那一颗下面（网页是 `#acct-menu` 绝对定位在 chip 下面）。"""
         menu = self._menu or self._rebuild_menu()
-        point = self.account.mapTo(self.account.viewport() if hasattr(self.account, "viewport")
-                                   else self.account, QPoint(0, self.account.height()))
+        point = self.account.mapToGlobal(QPoint(0, self.account.height()))
         menu.popup(point)
         return menu
 
