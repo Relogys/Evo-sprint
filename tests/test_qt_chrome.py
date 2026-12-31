@@ -33,6 +33,9 @@ import pathlib
 import re
 import sys
 import tempfile
+from unittest.mock import patch
+
+import shiboken6
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "code"))
@@ -43,7 +46,7 @@ os.environ["EVO_DATA_DIR"] = str(_TMP)
 import qt_guard  # noqa: F401,E402  别弹浏览器（要赶在项目代码之前 import）
 
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
 from PySide6.QtGui import QWindowStateChangeEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMainWindow, QWidget  # noqa: E402
 
@@ -84,20 +87,33 @@ class MaxBox(QWidget):
         return self._max
 
 
+class DpiBox(QWidget):
+    """按指定 DPR 汇报缩放倍率的窗口，用于无头验证物理坐标换算。"""
+
+    def __init__(self, dpr=1.0, width=1280, height=800):
+        QWidget.__init__(self)
+        self._dpr = float(dpr)
+        self.resize(width, height)
+
+    def devicePixelRatio(self):
+        return self._dpr
+
+
 def pack(x, y):
     """`WM_NCHITTEST` 那个 `lParam` 的两半（网页那边 `e.clientX` / `clientY` 就是它）。"""
     return ((y & 0xFFFF) << 16) | (x & 0xFFFF)
 
 
-def hit(msg_type=C.WM_NCHITTEST, x=0, y=0, window=None, event_type=b"windows_generic_MSG"):
+def hit(msg_type=C.WM_NCHITTEST, x=0, y=0, window=None, event_type=b"windows_generic_MSG", hwnd=None):
     """喂一条真 `MSG` 给 `NcHitFilter`，回 `(拦了没, 答案)`。
 
     ⚠ `nativeEventFilter` 的第二个入参是 **MSG 的地址**（`ctypes.wintypes.MSG.from_address()`），
     不是结构体本身 —— 所以这里造一个真的再 `addressof()`。"""
+    bar = window if window is not None else win_box()
     msg = ctypes.wintypes.MSG()
+    msg.hWnd = int(hwnd) if hwnd is not None else (int(bar.winId()) if bar.isVisible() else 0)
     msg.message = msg_type
     msg.lParam = pack(x, y)
-    bar = window if window is not None else win_box()
     return C.NcHitFilter(bar).nativeEventFilter(event_type, ctypes.addressof(msg))
 
 
@@ -490,6 +506,7 @@ def hitfilter_checks(out):
 
     # ---- 答案落在 MSG 外面（回 tuple，不写 lResult）----
     msg = ctypes.wintypes.MSG()
+    msg.hWnd = int(box.winId())
     msg.message = C.WM_NCHITTEST
     msg.lParam = pack(400, 10)
     before = msg.lParam
@@ -501,8 +518,139 @@ def hitfilter_checks(out):
     return report(d)
 
 
+# ---------- 第六组：生命周期、句柄隔离、高 DPI 换算与标题栏状态同步 ----------
+def contract_checks(out):
+    """A 类契约测试：过滤器强引用与销毁卸载、hWnd 校验、1.5x/2.0x DPR 换算、顶层状态同步。"""
+    d = {}
+
+    # ---- 1. install() 强引用持有、重复安装清理旧过滤器、销毁时自动卸载 ----
+    removed = []
+    real_remove = app.removeNativeEventFilter
+    with patch.object(app, "removeNativeEventFilter",
+                      side_effect=lambda f: (removed.append(f), real_remove(f))[1]):
+        win = QMainWindow()
+        win.resize(1280, 800)
+        C.install(win)
+        filt1 = getattr(win, "_nc_hit_filter", None)
+        d["install 在窗口保存 NcHitFilter 强引用"] = isinstance(filt1, C.NcHitFilter)
+
+        # 重复调用 install() 先卸载旧过滤器再挂新过滤器
+        C.install(win)
+        filt2 = getattr(win, "_nc_hit_filter", None)
+        d["重复 install 替换过滤器并卸载旧实例"] = (
+            isinstance(filt2, C.NcHitFilter) and filt2 is not filt1 and filt1 in removed
+        )
+
+        win.show()
+        app.processEvents()
+        msg_dead = ctypes.wintypes.MSG()
+        msg_dead.hWnd = int(win.winId())
+        msg_dead.message = C.WM_NCHITTEST
+        msg_dead.lParam = pack(400, 10)
+
+        win.close()
+        win.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+        d["窗口销毁后自动从 app 卸载过滤器"] = not shiboken6.isValid(win) and filt2 is not None and filt2 in removed
+        if filt2 is not None:
+            try:
+                after_destroy = filt2.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(msg_dead))
+            except RuntimeError:
+                after_destroy = None
+        else:
+            after_destroy = None
+        d["销毁后调用 nativeEventFilter 安全放行不抛 RuntimeError"] = after_destroy == (False, 0)
+
+    # 独立构造的 NcHitFilter 面对已销毁窗口也不抛 RuntimeError
+    dead = QWidget()
+    dead.resize(400, 200)
+    dead.show()
+    app.processEvents()
+    standalone = C.NcHitFilter(dead)
+    msg_orphan = ctypes.wintypes.MSG()
+    msg_orphan.hWnd = int(dead.winId())
+    msg_orphan.message = C.WM_NCHITTEST
+    msg_orphan.lParam = pack(100, 10)
+    dead.close()
+    dead.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    try:
+        orphan_res = standalone.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(msg_orphan))
+    except RuntimeError:
+        orphan_res = None
+    d["独立 NcHitFilter 遇已销毁窗口返回 (False, 0)"] = not shiboken6.isValid(dead) and orphan_res == (False, 0)
+
+    # ---- 2. msg.hWnd 匹配校验：防止劫持菜单 / 对话框 / 弹窗 ----
+    host = win_box()
+    host.show()
+    app.processEvents()
+    host_hwnd = int(host.winId())
+    geo = host.frameGeometry()
+    d["目标 hWnd 正常命中标题栏"] = hit(x=geo.x() + 400, y=geo.y() + 10, window=host, hwnd=host_hwnd) == (
+        True, C.HT_CAPTION)
+    d["非目标 hWnd 直接放行"] = hit(x=geo.x() + 400, y=geo.y() + 10, window=host, hwnd=host_hwnd + 999) == (False, 0)
+    d["空 hWnd 直接放行"] = hit(x=geo.x() + 400, y=geo.y() + 10, window=host, hwnd=0) == (False, 0)
+    host.close()
+
+    # ---- 3. 高 DPI（1.5x / 2.0x）与副屏负坐标物理转逻辑换算 ----
+    for dpr, label in ((1.5, "1.5x"), (2.0, "2.0x")):
+        hi = DpiBox(dpr=dpr, width=1280, height=800)
+        hi.show()
+        app.processEvents()
+        hgeo = hi.frameGeometry()
+        cases = (
+            ("标题栏中下", 400, 28, C.HT_CAPTION),
+            ("标题栏偏右", 1000, 10, C.HT_CAPTION),
+            ("按钮区", 1260, 10, C.HT_CLIENT),
+            ("上边", 400, 3, C.HT_TOP),
+            ("右边", 1277, 400, C.HT_RIGHT),
+            ("右下角", 1279, 799, C.HT_BOTTOMRIGHT),
+        )
+        ok_all = True
+        for _tag, lx, ly, want in cases:
+            px = int(round((hgeo.x() + lx) * dpr))
+            py = int(round((hgeo.y() + ly) * dpr))
+            if hit(x=px, y=py, window=hi) != (True, want):
+                ok_all = False
+                out.append(f"DPR {label} {_tag} ({lx},{ly})->({px},{py}) 期望 {want}")
+        d[f"{label} DPR 物理坐标精确命中标题栏/边框/按钮区"] = ok_all
+        if dpr == 1.5:
+            # 负坐标副屏：物理 (-3, 600) 按 1.5x 换算为逻辑 (-2, 400) 落入左边热区
+            neg_hit = hit(x=int(round((hgeo.x() - 2) * dpr)), y=int(round((hgeo.y() + 400) * dpr)), window=hi)
+            d["1.5x DPR 负坐标副屏命中左边热区"] = neg_hit == (True, C.HT_LEFT)
+        hi.close()
+
+    # ---- 4. 顶层窗口 WindowStateChange 自动同步 TitleBar 图标与 tooltip ----
+    sync_win = QMainWindow()
+    sync_win.resize(1280, 800)
+    sync_bar = C.install(sync_win)
+    sync_win.show()
+    app.processEvents()
+    icon_normal = sync_bar.max_btn.icon().pixmap(C.ICON_PX, C.ICON_PX).toImage()
+
+    sync_win.showMaximized()
+    app.processEvents()
+    icon_max = sync_bar.max_btn.icon().pixmap(C.ICON_PX, C.ICON_PX).toImage()
+    d["顶层窗口最大化自动同步标题栏 tip 与还原图标"] = (
+        sync_win.isMaximized() and sync_bar.max_btn.toolTip() == "还原" and icon_max != icon_normal
+    )
+
+    sync_win.showNormal()
+    app.processEvents()
+    icon_restored = sync_bar.max_btn.icon().pixmap(C.ICON_PX, C.ICON_PX).toImage()
+    d["顶层窗口还原自动同步标题栏 tip 与最大化图标"] = (
+        not sync_win.isMaximized() and sync_bar.max_btn.toolTip() == "最大化" and icon_restored == icon_normal
+    )
+    sync_win.close()
+    return report(d)
+
+
 GROUPS = (("copy_checks", copy_checks), ("logic_checks", logic_checks), ("titlebar_checks", titlebar_checks),
-          ("window_checks", window_checks), ("hitfilter_checks", hitfilter_checks))
+          ("window_checks", window_checks), ("hitfilter_checks", hitfilter_checks),
+          ("contract_checks", contract_checks))
 
 
 def main():
