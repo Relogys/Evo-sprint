@@ -38,8 +38,10 @@
 from __future__ import annotations
 
 import json
+import threading
 
-from PySide6.QtCore import QTimer, Qt, Signal
+import shiboken6
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel,
                                QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
@@ -534,11 +536,27 @@ class ToolsLaunchPage(_Themed, QWidget):
     里面换成它 —— `Lo*` 那四个小件随之退休（下一个提交删）。"""
 
     tool_opened = Signal(str)
+    _tips_loaded = Signal(int, object)
+    _copy_loaded = Signal(int, object)
+    _dialog_ready = Signal(int, object, object)
+    _share_done = Signal(int, object, int)
+    _tip_done = Signal(int, object, object)
 
     def __init__(self, parent=None):
         QWidget.__init__(self, parent)
         self.setObjectName("evoPage")
         self._entries = list(launch_options.entries())
+        self._tips_loaded_once = False
+        self._tips_seq = 0
+        self._copy_seq = 0
+        self._dialog_seq = 0
+        self._share_seq = 0
+        self._tip_seq = 0
+        self._tips_loaded.connect(self._on_tips_loaded, Qt.ConnectionType.QueuedConnection)
+        self._copy_loaded.connect(self._on_copy_loaded, Qt.ConnectionType.QueuedConnection)
+        self._dialog_ready.connect(self._on_dialog_ready, Qt.ConnectionType.QueuedConnection)
+        self._share_done.connect(self._on_share_done, Qt.ConnectionType.QueuedConnection)
+        self._tip_done.connect(self._on_tip_done, Qt.ConnectionType.QueuedConnection)
         shell = QVBoxLayout(self)
         shell.setContentsMargins(0, 0, 0, 0)
         self.scroll = QScrollArea()
@@ -577,7 +595,6 @@ class ToolsLaunchPage(_Themed, QWidget):
         #: 改成先空着建、第一帧再问，`TipsList` 顶上那行状态就是 `:61` 那句
         self._tips = []
         self.page = qt_launch.attach_launch(self, groups=self._grouped(), tips=self._tips)
-        QTimer.singleShot(0, self._fill_tips_now)
         self.page.asked_copy.connect(self.fill_copy)
         self.page.asked_share.connect(lambda: self._dialog(qt_launch.ShareDialog))
         self.page.asked_tip.connect(lambda: self._dialog(qt_launch.TipDialog))
@@ -585,62 +602,113 @@ class ToolsLaunchPage(_Themed, QWidget):
         root.addWidget(_credit())
         self.page.apply_theme()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._ensure_tips_loaded()
+
+    def _ensure_tips_loaded(self):
+        if self._tips_loaded_once:
+            return False
+        self._tips_loaded_once = True
+        self._fill_tips_now()
+        return True
+
+    def _run_bg(self, fn):
+        worker = threading.Thread(target=fn, daemon=True)
+        worker.start()
+        return worker
+
+    def _emit_if_valid(self, signal, *args):
+        if not shiboken6.isValid(self):
+            return
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            return
+
     def _grouped(self):
-        """19 个三元组按组分好（组名从 `launch_options.GROUPS` 取）。"""
+        """19 个三元组按组分好（组名从 `launch_options.GROUPS` 取，保留每项自身 `set_id`）。"""
         names = {g["id"]: g["title"] for g in launch_options.GROUPS}
         out = []
-        for group_id, _set_id, item in self._entries:
+        for group_id, set_id, item in self._entries:
+            entry = (group_id, set_id, item)
             for one in out:
                 if one[0] == group_id:
-                    one[2].append(item)
+                    one[2].append(entry)
                     break
             else:
-                out.append([group_id, names.get(group_id, group_id), [item]])
+                out.append([group_id, names.get(group_id, group_id), [entry]])
         return [tuple(one) for one in out]
 
     def fill_copy(self, _tab=None):
-        """「抄作业」那一栏第一次打开才联网问（`qt_launch.live_presets()` → `community.presets()`）。
-
-        ⚠ **摆一帧再问**：网页那边是 `fetch` 异步，壳里 `community._call` 是同步 HTTP ——
-        直接问会把整窗冻住（探针里没网时就是卡在那儿，20 分钟不动）。先写「正在问…」
-        画出去，下一帧再问（同 `qt_settings.reload_shots` 那个 `QTimer.singleShot(0)` 的做法）。
-        方案先审后发，所以审过之前显示 `preset_name()` 自动起的名；点一行抄那一行。"""
-
+        """「抄作业」那一栏第一次打开才在后台线程联网问（`qt_launch.live_presets()` → `community.presets()`）。"""
         self.page.clear_copy()
         self.page.copy_state.setText(COPY_ASKING)
-        QTimer.singleShot(0, self._fill_copy_now)
+        self._fill_copy_now()
         return COPY_ASKING
 
     def _fill_tips_now(self):
-        """第一帧再问「非官方」（`:52-70`）。`TipsList.state` 就是 `:61` 那句状态行。"""
-        import qt_launch
-
+        """首次显示时在后台线程拉取「非官方」网友投稿并通过信号回传主线程。"""
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
+            return ""
+        self._tips_seq += 1
+        seq = self._tips_seq
         self.page.tips.set_loading(True)
-        host = QApplication.instance()
-        if host is not None:
-            host.processEvents()
-        try:
-            self._tips = qt_launch.live_tips()
-        except Exception:  # noqa: BLE001  没网、没登录都算空的
-            self._tips = []
+
+        def _worker():
+            import qt_launch
+
+            try:
+                tips = qt_launch.live_tips()
+            except Exception:  # noqa: BLE001  没网、没登录都算空的
+                tips = []
+            self._emit_if_valid(self._tips_loaded, seq, tips)
+
+        self._run_bg(_worker)
+        return self.page.tips.state.text()
+
+    def _on_tips_loaded(self, seq, tips):
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
+            return
+        if seq != self._tips_seq:
+            return
+        self._tips = list(tips or [])
         self.page.tips.set_tips(self._tips, None)
-        return self.page.tips.set_loading(False, "" if self._tips else "这一栏现在是空的")
+        self.page.tips.set_loading(False, "" if self._tips else "这一栏现在是空的")
 
     def _fill_copy_now(self):
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
+            return 0
+        self._copy_seq += 1
+        seq = self._copy_seq
+
+        def _worker():
+            import qt_launch
+
+            try:
+                presets = qt_launch.live_presets()
+            except Exception:  # noqa: BLE001  没网、没登录都算空的
+                presets = []
+            self._emit_if_valid(self._copy_loaded, seq, presets)
+
+        self._run_bg(_worker)
+        return seq
+
+    def _on_copy_loaded(self, seq, presets):
         import qt_launch
 
-        try:
-            presets = qt_launch.live_presets()
-        except Exception:  # noqa: BLE001  没网、没登录都算空的
-            presets = []
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
+            return
+        if seq != self._copy_seq:
+            return
+        self.page.clear_copy()
         if not presets:
             self.page.copy_state.setText(qt_launch.part_desc(qt_launch.PART_EMPTY))
-            return self.page.copy_state.text()
+            return
         approved = [one for one in presets if qt_launch.is_approved(one)] or presets
         for one in approved:
             self.page.add_copy_row(qt_launch.PresetRow(self.page, one, {}, self._use))
         self.page.copy_state.setText(COPY_COUNT.format(count=len(approved)))
-        return len(approved)
 
     def _use(self, one):
         """点一行方案：抄那一行（`preset_line()` 拼成命令行贴到剪贴板）。"""
@@ -652,25 +720,37 @@ class ToolsLaunchPage(_Themed, QWidget):
         return text
 
     def _dialog(self, kind):
-        """分享 / 投稿那个弹窗（模态）。
+        """分享 / 投稿那个弹窗（模态）：先在后台线程查登录态，再经信号回主线程弹出。"""
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
+            return False
+        self._dialog_seq += 1
+        seq = self._dialog_seq
 
-        ⚠ **第 108 轮**：原来只有 `kind(self.page)` —— 那两个弹窗的构造签名是
-        `ShareDialog(parent, items, signed_in, nickname, name_max, blocked)` 和
-        `TipDialog(parent, signed_in, args_max, effect_max, effect_min, per)`，
-        只给一个 parent → `items` 是空的、`signed_in` 恒为 True、昵称空串，
-        于是「分享我的方案」永远停在 `empty` 那一 part（「一件都没选」），
-        两个弹窗的 `submitted` 信号也没人接（第 103 类：链末端落在空壳上）。
-        现在：勾选项 + 那几格数字喂进去、登录状态问 `community.mine()`、
-        `submitted` 接上 `community.share()` / `community.submit_tip()`，
-        交完重问一次非官方那一栏（方案先审后发、投稿也是，网页那边脚本就是这么刷的）"""
+        def _worker():
+            import qt_launch
+
+            try:
+                me = qt_launch.live_mine() or {}
+            except Exception:  # noqa: BLE001
+                me = {}
+            self._emit_if_valid(self._dialog_ready, seq, kind, me)
+
+        self._run_bg(_worker)
+        return True
+
+    def _on_dialog_ready(self, seq, kind, me):
         import qt_launch
 
-        page = getattr(self, "page", None)
-        me = qt_launch.live_mine() or {}
-        signed_in = bool(me.get("account"))
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
+            return
+        if seq != self._dialog_seq:
+            return
+        page = self.page
+        info = me if isinstance(me, dict) else {}
+        signed_in = bool(info.get("account"))
         if kind is qt_launch.ShareDialog:
             dialog = kind(page, items=self._share_items(), signed_in=signed_in,
-                          nickname=str(me.get("account") or ""))
+                          nickname=str(info.get("account") or ""))
             dialog.submitted.connect(lambda payload: self._shared(page, payload))
         else:
             dialog = kind(page, signed_in=signed_in)
@@ -678,7 +758,6 @@ class ToolsLaunchPage(_Themed, QWidget):
         dialog.apply_theme()
         dialog.exec()
         dialog.deleteLater()
-        return True
 
     def _share_items(self):
         """勾上的那几项 → `[{"id", "values"}]`（`community.share()` 要的那个形状，
@@ -692,26 +771,75 @@ class ToolsLaunchPage(_Themed, QWidget):
         return out
 
     def _shared(self, page, payload):
-        """交上去一份方案。`community.share()` 回的是服务器那份（审过之前显示自动起的名）"""
-        import qt_launch
+        """交上去一份方案（后台线程执行 `community.share()`）。"""
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
+            return None
+        self._share_seq += 1
+        seq = self._share_seq
+        name = str(payload.get("name") or "")
+        items = list(payload.get("items") or [])
+        signed = bool(payload.get("signed"))
+        count = len(items)
 
-        got = qt_launch.live_share(str(payload.get("name") or ""), payload.get("items") or [],
-                                   bool(payload.get("signed")))
+        def _worker():
+            import qt_launch
+
+            try:
+                got = qt_launch.live_share(name, items, signed)
+            except Exception:  # noqa: BLE001
+                got = None
+            self._emit_if_valid(self._share_done, seq, got, count)
+
+        self._run_bg(_worker)
+        return seq
+
+    def _on_share_done(self, seq, got, count):
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
+            return
+        if seq != self._share_seq:
+            return
         if got is None:
             self.page.copy_state.setText(SHARE_FAILED)
-            return None
-        self.page.copy_state.setText(SHARE_DONE.format(count=len(payload.get("items") or [])))
-        return got
+            return
+        self.page.copy_state.setText(SHARE_DONE.format(count=count))
 
     def _tip_submitted(self, page, payload):
-        """投一条（先审后发）。交完重问非官方那一栏"""
-        import qt_launch
-
-        got = qt_launch.live_submit_tip(str(payload.get("args") or ""), str(payload.get("effect") or ""))
-        if got is None:
+        """投一条（先审后发，后台线程提交并刷新非官方那一栏）。"""
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
             return None
-        self.page.tips.set_tips(qt_launch.live_tips(force=True), None)
-        return got
+        self._tip_seq += 1
+        seq = self._tip_seq
+        args = str(payload.get("args") or "")
+        effect = str(payload.get("effect") or "")
+
+        def _worker():
+            import qt_launch
+
+            try:
+                got = qt_launch.live_submit_tip(args, effect)
+            except Exception:  # noqa: BLE001
+                got = None
+            tips = None
+            if got is not None:
+                try:
+                    tips = qt_launch.live_tips(force=True)
+                except Exception:  # noqa: BLE001
+                    tips = None
+            self._emit_if_valid(self._tip_done, seq, got, tips)
+
+        self._run_bg(_worker)
+        return seq
+
+    def _on_tip_done(self, seq, got, tips):
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.page):
+            return
+        if seq != self._tip_seq:
+            return
+        if got is None or tips is None:
+            return
+        self._tips = list(tips or [])
+        self.page.tips.set_tips(self._tips, None)
+        self.page.tips.set_loading(False, "" if self._tips else "这一栏现在是空的")
 
     def launch_body(self):
         return getattr(self, "page", None)
@@ -837,6 +965,8 @@ class ToolsRoot(QStackedWidget):
         if widget is None:
             return False
         self.setCurrentWidget(widget)
+        if key == "tools.launch" and hasattr(widget, "_ensure_tips_loaded"):
+            widget._ensure_tips_loaded()
         return True
 
     def _build(self, key):

@@ -469,7 +469,7 @@ def can_vote(one, me=None):
     """登录了、而且不是自己投的才能投。"""
     got = one or {}
     mine_id = (me or {}).get("id") or (me or {}).get("account_id")
-    return bool(mine_id) and str(got.get("by")) == str(mine_id)
+    return bool(mine_id) and str(got.get("by")) != str(mine_id)
 
 
 def can_delete(one, me=None):
@@ -497,6 +497,14 @@ def is_approved(preset):
     return bool(got.get("approved") or got.get("name"))
 
 
+def _format_item_args(args, values):
+    text = str(args or "").strip()
+    clean = {str(k): str(v).strip() for k, v in (values or {}).items() if v is not None and str(v).strip() != ""}
+    filled = _FIELD_RE.sub(lambda m: clean.get(m.group(1), m.group(0)), text)
+    rest = [f"+{k} {v}" for k, v in clean.items() if "{" + k + "}" not in text]
+    return " ".join([part for part in (filled, *rest) if part]).strip()
+
+
 def preset_line(preset, entries=None):
     """一个方案拼成命令行（`_tools_launch_copy.html` 那个「抄这一行」）。
 
@@ -508,25 +516,19 @@ def preset_line(preset, entries=None):
     labels = labels_of(entries if entries is not None else launch_options.entries())
     chosen, order = {}, []
     for one in (preset or {}).get("items") or []:
-        id_ = str(one.get("id") or "")
+        got = one if isinstance(one, dict) else {}
+        id_ = str(got.get("id") or "")
         if not id_:
             continue
         info = labels.get(id_) or {}
         args = str(info.get("args") or id_).strip()
-        values = one.get("values") or {}
-        tail = " ".join(f"+{key} {int(value)}" for key, value in values.items() if str(value).strip() != "")
-        chosen[id_] = {"args": f"{args} {tail}".strip(), "set": info.get("set") or ""}
+        chosen[id_] = {"args": _format_item_args(args, got.get("values")), "set": info.get("set") or ""}
         order.append(id_)
     return cmd_line(order, chosen), order
 
 
 def share_chosen(items, entries=None):
-    """分享弹窗那一坨 `[{"id", "values"}]` → `(命令行, order)`。
-
-    ⚠ **第 108 轮**：`ShareDialog._refresh()` 原来直接把 `{id: values}` 塞给 `cmd_line()`，
-    而 `cmd_line()` 要的 `chosen` 是 `{id: {"args": …, "set": …}}` —— 认不出来就
-    `str(one)` 兜底，于是预览那一格打的是 `{'fps': '144'}` 这种字典字面量。
-    和 `preset_line()` 同一套算法：回清单里查真正的 `+args`，数字拼在后面。"""
+    """分享弹窗那一坨 `[{"id", "values"}]` → `(命令行, order)`。"""
     import launch_options
 
     labels = labels_of(entries if entries is not None else launch_options.entries())
@@ -538,9 +540,7 @@ def share_chosen(items, entries=None):
             continue
         info = labels.get(id_) or {}
         args = str(info.get("args") or id_).strip()
-        values = got.get("values") or {}
-        tail = " ".join(f"+{key} {value}" for key, value in values.items() if str(value).strip() != "")
-        chosen[id_] = {"args": f"{args} {tail}".strip(), "set": info.get("set") or ""}
+        chosen[id_] = {"args": _format_item_args(args, got.get("values")), "set": info.get("set") or ""}
         order.append(id_)
     return cmd_line(order, chosen), order
 
@@ -1249,7 +1249,7 @@ class TipsList(_T2):
         #: `:54` `<p class="lo-tips-note">`「以下启动项为网友提供，不保证其有效性，
         #: 获赞多的启动项将并入正式启动项。」
         #: ⚠ 第 124 轮：`:56` 那个 `#lo-tips-mine` 的 `<h3>`「我投稿的 N」
-        self.mine = QLabel(TIPS_MINE)
+        self.mine = QLabel(TIPS_MINE, self)
         self.mine.setObjectName("evoLoTipsMine")
         self.mine.setVisible(False)
         self.note = QLabel(TIPS_NOTE)
@@ -1257,6 +1257,7 @@ class TipsList(_T2):
         self.note.setProperty("muted", True)
         self.note.setWordWrap(True)
         box.addWidget(self.note)
+        box.addWidget(self.mine)
         #: `:61` `<p class="muted" id="lo-tips-state-text">`「正在读取网友提供的启动项…」
         #: （联网那一档；`qt_tools.ToolsLaunchPage.fill_copy` 那一路用的就是它）
         self.state = QLabel("")
@@ -1339,7 +1340,9 @@ class TipsList(_T2):
         #: 那个 h3 建完 setVisible(False) 一次、**没有露的路径**——壳里 tips
         #: 平铺（mine + 别人的混在 rows 里），重填完看 rows 里有没有「我投稿的」
         for row in self.rows:
+            self.rows_box.removeWidget(row)
             row.setParent(None)
+            row.deleteLater()
         self.rows = []
         for one in tips or []:
             row = TipsRow(self, one, me)
@@ -1496,10 +1499,10 @@ class ShareDialog(_Themed, QDialog):
         box.addWidget(self.err)
         self.err.setVisible(False)
         self.buttons = QDialogButtonBox()
-        self.cancel = self.buttons.addButton("取消", QDialogButtonBox.ButtonRole.ResetRole)
+        self.cancel = self.buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
         self.go = self.buttons.addButton("分享", QDialogButtonBox.ButtonRole.AcceptRole)
         self.buttons.accepted.connect(self.submit)
-        self.buttons.rejected.connect(self.close)
+        self.buttons.rejected.connect(self.reject)
         box.addWidget(self.buttons)
         self.name.textChanged.connect(lambda _=None: self._refresh())
         self.anon.toggled.connect(lambda on, who="anon": self._on_anon(who, on))
@@ -1562,6 +1565,7 @@ class ShareDialog(_Themed, QDialog):
         self.err.setVisible(False)
         payload = {"items": self._items, "name": self.name.text(), "signed": self.signed() == "1"}
         self.submitted.emit(payload)
+        self.accept()
         return payload
 
     def apply_theme(self):
@@ -1672,10 +1676,10 @@ class TipDialog(_Themed, QDialog):
         box.addWidget(self.err)
         self.err.setVisible(False)
         self.buttons = QDialogButtonBox()
-        self.buttons.addButton("取消", QDialogButtonBox.ButtonRole.ResetRole)
+        self.cancel = self.buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
         self.go = self.buttons.addButton("投稿", QDialogButtonBox.ButtonRole.AcceptRole)
         self.buttons.accepted.connect(self.submit)
-        self.buttons.rejected.connect(self.close)
+        self.buttons.rejected.connect(self.reject)
         box.addWidget(self.buttons)
         self.args.textChanged.connect(lambda _=None: self._refresh())
         self.effect.textChanged.connect(lambda _=None: self._refresh())
@@ -1718,6 +1722,7 @@ class TipDialog(_Themed, QDialog):
         self.err.setVisible(False)
         payload = {"args": clean_words(args), "effect": clean_words(effect)}
         self.submitted.emit(payload)
+        self.accept()
         return payload
 
     def apply_theme(self):
@@ -1933,11 +1938,17 @@ class LaunchPage(_Themed, QScrollArea):
         #: `(组 id, 选一个的组 id, 项 dict)` —— `parse_launch(line, entries)` 要的那套。
         #: `groups` 是 `_grouped()` 那种 `[组 id, 组名, [项 dict, …]]`；「选一个」那组靠
         #: `pick_group` 认 `LaunchItem._group`，这边留空串（`parse_launch` 只看 args 对不对得上）
-        self._entries = [(str(group[0] if isinstance(group, tuple) else ""), "", entry)
-                         for group in groups or []
-                         for entry in (list(group[2]) if isinstance(group, tuple) and len(group) > 2 and isinstance(group[2], list)
-                                       else [group] if isinstance(group, dict) else [])
-                         if isinstance(entry, dict)]
+        self._entries = []
+        for group in groups or []:
+            gid = str(group[0] if isinstance(group, tuple) else "")
+            raw_entries = (list(group[2]) if isinstance(group, tuple) and len(group) > 2
+                           and isinstance(group[2], (list, tuple))
+                           else [group] if isinstance(group, dict) else [])
+            for entry in raw_entries:
+                if isinstance(entry, tuple) and len(entry) > 2 and isinstance(entry[2], dict):
+                    self._entries.append((str(entry[0] or gid), str(entry[1] or ""), entry[2]))
+                elif isinstance(entry, dict):
+                    self._entries.append((gid, str(entry.get("set") or ""), entry))
         self._build_items(groups)
         self.set_tab(TAB_MINE)
         # ⚠ 第 108 轮：网页那份记在 `localStorage["evo-launch"]`，第 82 轮换页的时候
@@ -1981,14 +1992,20 @@ class LaunchPage(_Themed, QScrollArea):
 
     def _build_items(self, groups):
         for one in self.items:
+            self.items_box.removeWidget(one)
             one.setParent(None)
+            one.deleteLater()
         self.items = []
         for group in groups or []:
             entries = group[2] if isinstance(group, tuple) and len(group) > 2 else group
-            title = group[1] if isinstance(group, tuple) else ""
             for entry in entries or []:
-                item = entry[2] if isinstance(entry, tuple) and len(entry) > 2 else entry
-                widget = LaunchItem(self, item, title)
+                if isinstance(entry, tuple) and len(entry) > 2:
+                    item = entry[2]
+                    set_id = str(entry[1] or (item.get("set") if isinstance(item, dict) else "") or "")
+                else:
+                    item = entry
+                    set_id = str((item.get("set") if isinstance(item, dict) else "") or "")
+                widget = LaunchItem(self, item, set_id)
                 #: ⚠ **第 82 轮才接上**：`LaunchItem.picked` 那个信号第 34 轮就声明了、
                 #: `_on_toggle` 也 emit 了，`LaunchPage` 这里**一个 connect 都没有** ——
                 #: 勾上任何一项，右边那一行都不动（网页是 `lo-item` 的 click → `render()`）
@@ -2259,8 +2276,7 @@ class LaunchPage(_Themed, QScrollArea):
         self.cmd.set_chosen(self._chosen)
         for one in self.items:
             one.set_picked(one.id() in self._chosen)
-        if got["extra"]:
-            self.cmd.extra.setText(got["extra"])
+        self.cmd.extra.setText(got["extra"] or "")
         if got["tips"]:
             self.tips.set_tips(got["tips"], None)
         self.cmd.set_chosen(self._chosen)
