@@ -1394,12 +1394,140 @@ def switch_aria_checks():
     return out
 
 
+def async_shots_and_timer_checks():
+    """契约测试：reload_shots 异步扫描不阻塞主线程、代数令牌过滤过期结果、销毁后 4 处 singleShot 无 RuntimeError。"""
+    import threading  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    from unittest import mock  # noqa: PLC0415
+    import shiboken6  # noqa: PLC0415
+    from PySide6.QtCore import QCoreApplication, QEvent  # noqa: PLC0415
+    import qt_shots  # noqa: PLC0415
+
+    out = {}
+
+    def _pump(pred, timeout=1.5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if pred():
+                return True
+            time.sleep(0.01)
+        app.processEvents()
+        return bool(pred())
+
+    # 1. reload_shots 异步执行不阻塞主线程，后台传入 conn=None，完成后刷新 ShotsBlock
+    page = S.SettingsPage(data=S.collect(shown={"video": True}), defer=False)
+    try:
+        page._conn = object()
+        section = page.pages["data"]
+        section.fill(S.DATA_ROWS)
+        block = qt_shots.attach_block(page, None, False)
+        started = threading.Event()
+        release = threading.Event()
+        seen = {"conn": "unset", "bg": False}
+        fake_data = qt_shots.shots_data(count=12, size=4096, cleaned=(3, 1, 2048))
+
+        def slow_collect(conn=None):
+            seen["conn"] = conn
+            seen["bg"] = threading.current_thread() is not threading.main_thread()
+            started.set()
+            release.wait(timeout=0.3)
+            return fake_data
+
+        with mock.patch.object(qt_shots, "collect", side_effect=slow_collect):
+            t0 = time.monotonic()
+            page.reload_shots()
+            elapsed = time.monotonic() - t0
+            returned_fast = elapsed < 0.15 and not release.is_set()
+            started.wait(timeout=1.0)
+            still_counting = block.busy()
+            release.set()
+            updated = _pump(lambda: not block.busy() and block.shots() == fake_data)
+
+        usage_block = qt_shots.shots_pair(section)[0]
+        out["reload_shots 立即返回不阻塞主线程"] = returned_fast and seen["bg"]
+        out["reload_shots 后台线程独立开库传 None"] = seen["conn"] is None
+        out["reload_shots 统计中保持等待态完成后刷新"] = (
+            still_counting and updated and usage_block is not None
+            and "12" in usage_block.usage.text()
+        )
+    finally:
+        if shiboken6.isValid(page):
+            page.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            app.processEvents()
+
+    # 2. 代数令牌：旧任务晚于新任务完成时不覆盖新结果
+    page2 = S.SettingsPage(data=S.collect(shown={"video": True}), defer=False)
+    try:
+        section2 = page2.pages["data"]
+        section2.fill(S.DATA_ROWS)
+        block2 = qt_shots.attach_block(page2, None, False)
+        gen1_started = threading.Event()
+        gen1_release = threading.Event()
+        gen1_done = threading.Event()
+        old_data = qt_shots.shots_data(count=1, size=100, cleaned=(0, 0, 0))
+        new_data = qt_shots.shots_data(count=99, size=99999, cleaned=(5, 0, 5000))
+        call_no = {"n": 0}
+
+        def raced_collect(conn=None):
+            call_no["n"] += 1
+            idx = call_no["n"]
+            if idx == 1:
+                gen1_started.set()
+                gen1_release.wait(timeout=1.0)
+                gen1_done.set()
+                return old_data
+            return new_data
+
+        with mock.patch.object(qt_shots, "collect", side_effect=raced_collect):
+            page2.reload_shots()
+            gen1_started.wait(timeout=1.0)
+            page2.reload_shots()
+            got_new = _pump(lambda: block2.shots() == new_data)
+            gen1_release.set()
+            gen1_done.wait(timeout=1.0)
+            for _ in range(5):
+                app.processEvents()
+                time.sleep(0.01)
+
+        out["代数令牌过滤旧结果不覆盖新任务"] = got_new and block2.shots() == new_data
+    finally:
+        if shiboken6.isValid(page2):
+            page2.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            app.processEvents()
+
+    # 3. showEvent / resizeEvent 后立即销毁，4 处 QTimer.singleShot 不抛 RuntimeError
+    caught = []
+    old_hook = sys.excepthook
+
+    def _capture_hook(exc_type, exc_val, exc_tb):
+        caught.append((exc_type, exc_val))
+
+    sys.excepthook = _capture_hook
+    try:
+        page3 = S.SettingsPage(data=S.collect(shown={"video": True}), defer=True)
+        page3.resize(1100, 800)
+        page3.show()
+        page3.resize(600, 800)
+        shiboken6.delete(page3)
+        for _ in range(5):
+            app.processEvents()
+    finally:
+        sys.excepthook = old_hook
+
+    out["销毁后 4 处 singleShot 不抛 RuntimeError"] = len(caught) == 0
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("collect_checks", collect_checks),
           ("widget_checks", widget_checks), ("page_checks", page_checks),
           ("about_checks", about_checks), ("about_card_checks", about_card_checks), ("side_checks", side_checks),
           ("narrow_checks", narrow_checks), ("hotkey_checks", hotkey_checks), ("px_checks", px_checks),
           ("page_px_checks", page_px_checks), ("switch_key_checks", switch_key_checks), ("nav_pill_checks", nav_pill_checks),
-          ("switch_aria_checks", switch_aria_checks))
+          ("switch_aria_checks", switch_aria_checks),
+          ("async_shots_and_timer_checks", async_shots_and_timer_checks))
 def main():
     good = total = 0
     for name, func in groups:

@@ -259,8 +259,73 @@ def page_checks():
     return out
 
 
+def lifecycle_and_empty_state_checks():
+    """契约测试：NoticeCenter 带 WA_DeleteOnClose、open_notice_center 单实例复用、set_data 同步空态显隐。"""
+    import shiboken6  # noqa: PLC0415
+    from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: PLC0415
+    from PySide6.QtWidgets import QWidget  # noqa: PLC0415
+
+    out = {}
+    parent = QWidget()
+    try:
+        # 1. 连续调用 open_notice_center 复用同一实例并更新内容
+        first = N.open_notice_center(parent, DATA, CL, key="notice")
+        second = N.open_notice_center(parent, IMPORTANT_ONLY, CL, key="log")
+        children = parent.findChildren(N.NoticeCenter)
+        out["WA_DeleteOnClose 已启用"] = first.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose) is True
+        out["连续 open_notice_center 复用同一实例"] = first is second and len(children) == 1
+        out["复用实例同步刷新数据与标签页"] = second.data() is IMPORTANT_ONLY and second.active() == "log"
+
+        # 2. 关闭窗口后 WA_DeleteOnClose 自动销毁并清理宿主引用
+        first.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+        out["关窗后对象被回收"] = not shiboken6.isValid(first)
+        out["关窗后宿主缓存引用已清理"] = getattr(parent, "_notice_dialog", None) is None
+
+        # 3. 回收后再次打开创建新实例
+        reopened = N.open_notice_center(parent, DATA, CL)
+        out["关窗后再次打开新建有效实例"] = shiboken6.isValid(reopened) and reopened is not first
+
+        # 4. set_data 在非空 / 空（开启公告） / 空（关闭公告） / 非空间切换显隐
+        empty_enabled = {**DATA, "enabled": True, "notices": [], "new_count": 0}
+        empty_disabled = {**DATA, "enabled": False, "notices": [], "new_count": 0}
+
+        reopened.set_data(empty_enabled)
+        out["切到空公告(开启)显示空态隐藏列表与按钮"] = (
+            not reopened.empty.isHidden()
+            and reopened.empty_btn.isHidden()
+            and reopened.list.isHidden()
+        )
+
+        reopened.set_data(empty_disabled)
+        out["切到空公告(关闭)显示空态与去设置按钮并隐藏列表"] = (
+            not reopened.empty.isHidden()
+            and not reopened.empty_btn.isHidden()
+            and reopened.list.isHidden()
+        )
+
+        reopened.set_data(DATA)
+        out["切回非空公告隐藏空态与按钮并显示列表"] = (
+            reopened.empty.isHidden()
+            and reopened.empty_btn.isHidden()
+            and not reopened.list.isHidden()
+        )
+
+        reopened.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+    finally:
+        if shiboken6.isValid(parent):
+            parent.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            app.processEvents()
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("changelog_checks", changelog_checks),
-          ("widget_checks", widget_checks), ("page_checks", page_checks))
+          ("widget_checks", widget_checks), ("page_checks", page_checks),
+          ("lifecycle_and_empty_state_checks", lifecycle_and_empty_state_checks))
 def main():
     good = total = 0
     for name, func in groups:
