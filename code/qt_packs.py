@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import shiboken6
 from PySide6.QtCore import QRect, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap  # QColor / QPixmap 在 QtGui，不在 QtCore
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QDialog, QFrame,
@@ -122,8 +123,11 @@ def uncustom_kind(combo, edit):
 
 def pick_kind(combo, edit):
     """箱型那一格真正的值：选了自定义就用名称框那个（网页是 `custom_type`）。"""
-    if combo.currentData() == CUSTOM:
+    data = combo.currentData()
+    if data == CUSTOM:
         return edit.text().strip()
+    if data is not None:
+        return str(data)
     return combo.currentText()
 
 
@@ -917,7 +921,8 @@ class ManualDialog(_Themed, QWidget):
     saved = Signal(dict)
 
     def __init__(self, conn, parent=None):
-        QWidget.__init__(self, parent)
+        QWidget.__init__(self, parent, Qt.WindowType.Dialog)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setObjectName("evoDialog")
         self._conn = conn
         box = QVBoxLayout(self)
@@ -1327,10 +1332,15 @@ class PackDetail(_Themed, QFrame):
         # `{{ '确认这次' if pending else '保存修改' }}` —— 壳里第二支写成了「保存」（少两个字的切点对不上）
         self.confirm.setText("确认这次" if pending else "保存修改")
         self._shot_paths = {}
-        for key, path in (("qty", batch.get("qty_shot")), ("reward", batch.get("reward_shot"))):
+        for key, label in SHOTS:
+            path = batch.get(f"{key}_shot")
             pix = shot_pixmap(path)
-            self.shots[key].setPixmap(pix) if pix else None
-            self.shots[key].setText("") if pix else None
+            if pix:
+                self.shots[key].setPixmap(pix)
+                self.shots[key].setText("")
+            else:
+                self.shots[key].setPixmap(QPixmap())
+                self.shots[key].setText(f"暂无{label}")
             #: ⚠ 第 122 轮：放大那张要**原大**（缩略图那张是 180×120 缩过的），
             #: 所以按路径存一份、点了再问一次
             self._shot_paths[key] = path
@@ -1376,8 +1386,10 @@ class ReviewDialog(_Themed, QWidget):
     closed = Signal()
 
     def __init__(self, conn, accounts=None, default_claim=None, parent=None):
-        QWidget.__init__(self, parent)
+        QWidget.__init__(self, parent, Qt.WindowType.Dialog)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setObjectName("evoDialog")
+        self._closed_emitted = False
         self._conn = conn
         self._accounts = accounts or []
         self._default_claim = default_claim
@@ -1633,6 +1645,9 @@ class ReviewDialog(_Themed, QWidget):
             widget.setVisible(item is not None)
         self.title.setVisible(item is not None)
         if item is None:
+            for key, label in SHOTS:
+                self.thumbs[key].setPixmap(QPixmap())
+                self.thumbs[key].setText(f"暂无{label}")
             return
         self.qty.setValue(min(9999, max(1, int(item["quantity"] or 1))))
         self.heirloom.setChecked(bool(item["heirloom"]))
@@ -1647,10 +1662,14 @@ class ReviewDialog(_Themed, QWidget):
         self.player_label.setVisible(bool(item["player_name"]))
         self.reason.setText(item["reason"])
         self.reason.setVisible(bool(item["reason"]))
-        for key, path in (("qty", item["qty_shot"]), ("reward", item["reward_shot"])):
-            pix = shot_pixmap(path)
-            self.thumbs[key].setPixmap(pix) if pix else None
-            self.thumbs[key].setText("") if pix else None
+        for key, label in SHOTS:
+            pix = shot_pixmap(item.get(f"{key}_shot"))
+            if pix:
+                self.thumbs[key].setPixmap(pix)
+                self.thumbs[key].setText("")
+            else:
+                self.thumbs[key].setPixmap(QPixmap())
+                self.thumbs[key].setText(f"暂无{label}")
         self.prev.setEnabled(self._index > 0)
         self.next.setEnabled(self._index < len(self._items) - 1)
         self.err.setVisible(False)
@@ -1728,7 +1747,7 @@ class ReviewDialog(_Themed, QWidget):
         """批量确认：全选那一栏勾着就是全部，没勾就是当前这一条。"""
         ids = [item["batch_id"] for item in self._items] if self.all_box.isChecked() else \
             [self.current().get("batch_id")]
-        kind = self.bulk_type.currentData() or self.bulk_type.currentText()
+        kind = pick_kind(self.bulk_type, self.bulk_custom)
         result = bulk_confirm(self._conn, ids, kind)
         if not result["ok"]:
             self._say(result["error"])
@@ -1744,8 +1763,14 @@ class ReviewDialog(_Themed, QWidget):
                                                       if result["skipped"] else ""))
 
     def _close(self):
-        self.closed.emit()
-        self.hide()
+        self.close()
+
+    def closeEvent(self, event):
+        # 按钮关闭与标题栏叉号都只发一次 closed
+        if not self._closed_emitted:
+            self._closed_emitted = True
+            self.closed.emit()
+        super().closeEvent(event)
 
     def count(self):
         return len(self._items)
@@ -1790,6 +1815,7 @@ class PacksPage(_Themed, QWidget):
         self._loaded = not defer
         self._filter = "all"
         self._detail_id = None  # 展开的是哪一行
+        self._dialog = None
         self._review = None
         self.detail = None  # 展开那一行那块（第一次点开才建）
         self._pack_type = None
@@ -2074,9 +2100,23 @@ class PacksPage(_Themed, QWidget):
         qt_overview.open_browser(target)
         return target
 
+    def _clear_dialog(self, attr, dialog):
+        # 只清理仍指向该实例的引用 避免旧弹窗延迟销毁误清新弹窗
+        if getattr(self, attr, None) is dialog:
+            setattr(self, attr, None)
+
+    def _close_existing_dialog(self, attr):
+        old = getattr(self, attr, None)
+        if old is not None:
+            setattr(self, attr, None)
+            if shiboken6.isValid(old):
+                old.close()
+
     def open_manual(self):
+        self._close_existing_dialog("_dialog")
         dialog = ManualDialog(self._conn, parent=self)
         dialog.saved.connect(lambda _b: self.reload())
+        dialog.destroyed.connect(lambda _obj=None, dlg=dialog: self._clear_dialog("_dialog", dlg))
         self._dialog = dialog
         dialog.show()
         return dialog
@@ -2182,6 +2222,7 @@ class PacksPage(_Themed, QWidget):
     # ---------- 核对对话框 ----------
     def open_review(self):
         """「查看待核对 →」那颗：拉队列、开对话框。"""
+        self._close_existing_dialog("_review")
         shape = accounts_shape(self._conn) if self._conn is not None else {"accounts": [], "all": True}
         acct_id = None if shape.get("all") else shape.get("account_id")
         queue = collect_pending(self._conn, account_id=acct_id, accounts=shape.get("accounts"))
@@ -2190,6 +2231,9 @@ class PacksPage(_Themed, QWidget):
                               default_claim=current.get("id") if isinstance(current, dict) else None, parent=self)
         dialog.load(queue["items"])
         dialog.apply_theme()
+        dialog.closed.connect(self.reload)
+        dialog.closed.connect(lambda dlg=dialog: self._clear_dialog("_review", dlg))
+        dialog.destroyed.connect(lambda _obj=None, dlg=dialog: self._clear_dialog("_review", dlg))
         self._review = dialog
         dialog.show()
         return dialog
