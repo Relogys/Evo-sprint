@@ -30,7 +30,7 @@ import time
 NOUN_DEFAULT = "选手"  # 页面上怎么称呼名单里的人：赛事是"选手"，主播名单是"主播"
 MAIN_FOLD = 4  # 主舞台多于这么多路时，没开播的收起来（一两路的官方直播照旧都列着）
 MAIN_MAX = 24  # 主舞台最多 24 路（2026-11-21 用户定的）
-STATUS_SECONDS = 60_000  # 页面每 60 秒问一次谁在播（模板 tick() 那个 60000）
+STATUS_SECONDS = 60  # 页面每 60 秒问一次谁在播 秒级间隔
 SIDES = ("all", "live")  # 筛选：全部 / 在播的
 LAYOUTS = (1, 2, 3, 4)  # 同时看几路
 GRID_LABELS = ("单屏", "双屏", "三屏", "四屏", "四宫格")
@@ -73,7 +73,7 @@ DM_LANES = 5  # 一层分几行（模板 shoot() 那个 5 行）
 DOUYU_ESCAPE = (("@S", "/"), ("@A", "@"), ("@G", "#"))  # 斗鱼那三个转义（973 行 douyuValue）
 BILI_MAGIC = 0x75646E00  # B站弹幕帧的头（\x00\x00\x00un）
 TWITCH_SPLIT = "\r\n"
-TWITCH_TAGS_RE = re.compile(r"^@([\w-]+(?:=[^ ]*)?)(?: |;)")
+TWITCH_TAGS_RE = re.compile(r"^@(\S+)\s+")
 TWITCH_COLORS = ("#FF5A5A", "#58A6FF", "#7AC84B", "#FF9F40", "#B77BFF", "#FF8FC7")
 
 SIDE_STORE = "evo-watch-side"  # 右边那一栏收起过（localStorage 那两个键）
@@ -367,7 +367,7 @@ def set_layout(slots, count, grid=None, recent=None):
         for index in keep:
             if index < count and (slots or {}).get(index):
                 out[index] = slots[index]
-    return {"slots": out, "layout": int(count), "grid": grid, "focus": 0 if 0 not in out else out.get(0) and 0}
+    return {"slots": out, "layout": int(count), "grid": grid, "focus": 0}
 
 
 def layout_text(count, grid=None):
@@ -535,7 +535,7 @@ def twitch_lines(text):
 
 
 TWITCH_ACTION_RE = re.compile(r"^\x01ACTION ([\s\S]*?)\x01?$")
-TWITCH_NICK_RE = re.compile(r"^:([^!@ ]+)!")
+TWITCH_NICK_RE = re.compile(r"(?:^|\s):([^!@ ]+)!")
 
 
 def twitch_message(line):
@@ -554,8 +554,12 @@ def twitch_message(line):
     if colon < 0:
         return None, None
     content = stripped[colon + 2:]
-    tags = TWITCH_TAGS_RE.match(stripped)
-    nick = TWITCH_NICK_RE.match(stripped)
+    action = TWITCH_ACTION_RE.match(content)
+    if action:
+        content = action.group(1)
+    head = stripped[:at_chat]
+    tags = TWITCH_TAGS_RE.match(head)
+    nick = TWITCH_NICK_RE.search(head)
     return twitch_color({"color": _twitch_color_tag(tags.group(1)) if tags else None},
                         nick.group(1) if nick else ""), content
 
@@ -637,7 +641,8 @@ def tick_due(last_try, now=None, visible=True, gap=STATUS_SECONDS):
     """该不该问一次（模板 1659–1662）：页面看不见时不问，超过 60 秒没问就马上问。"""
     if not visible:
         return False
-    return (now or time.time()) - float(last_try or 0) >= gap
+    now_ts = time.time() if now is None else float(now)
+    return now_ts - float(last_try or 0) >= gap
 
 
 def store_key(prefix, name=""):

@@ -547,9 +547,10 @@ def stream_checks():
     try:
         host3 = P.build_player(danmaku=True)
         ck("接上了", S.play(host3, _p1, slot="2"), True)
+        pl = host3.player()
+        _pump_for(pl, lambda one: one.sourceDevice() is not None)
         ck("格子号传下去了", kept.get("slot"), "2")
         ck("房间号传下去了", kept.get("room"), "12345")
-        pl = host3.player()
         ck("源是那个 StreamDevice", pl.sourceDevice() is not None, True)
         ck("记住是哪一位", host3._watch_id, _p1["id"])
         for _ in range(120):
@@ -590,6 +591,7 @@ def stream_checks():
     try:
         host4 = P.build_player(danmaku=False)
         ck("抖音那一支接上了", S.play(host4, {"id": "p9", "platform": "twitch"}), True)
+        _pump_for(host4.player(), lambda one: one.source().toString() == _TEMP_MP4.as_uri())
         ck("地址是 QUrl（指那个真 mp4）", host4.player().source().toString(), _TEMP_MP4.as_uri())
         _pump_for(host4.player(), lambda one: one.mediaStatus() in (QMediaPlayer.LoadedMedia,
                                                                     QMediaPlayer.BufferedMedia))

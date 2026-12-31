@@ -521,6 +521,9 @@ class QrLoginDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
         self._timer.timeout.connect(self.poll)
+        from qt_watch_stream import AsyncNetRunner
+
+        self._net = AsyncNetRunner(self)
 
     # ---------- 三颗按钮那一半 ----------
     def say(self, text, qr=False, refresh=False, logout=False):
@@ -531,10 +534,32 @@ class QrLoginDialog(QDialog):
         self.logout.setVisible(bool(logout))
         return text
 
+    def _on_qr_ready(self, found):
+        if not isinstance(found, dict) or not found:
+            self.say(LOGIN_NO_QR.format(detail="这个平台没有扫码登录"))
+            self.refresh.setVisible(True)
+            return
+        try:
+            pixmap = qr_pixmap(found.get("url") or "")
+        except Exception as error:  # noqa: BLE001  二维码内容太长画不下 给一颗换一个
+            self.say(LOGIN_NO_QR.format(detail=error))
+            self.refresh.setVisible(True)
+            return
+        self._key = found.get("key") or ""
+        self.qr.setPixmap(pixmap)
+        self.say(LOGIN_SCAN.format(name=self._name), qr=True)
+        self._timer.start()
+
+    def _on_qr_error(self, error):
+        self.say(LOGIN_NO_QR.format(detail=error))
+        self.refresh.setVisible(True)
+
     def ask_qr(self):
-        """`:1496 loginQr`：向平台要一个二维码，画出来，开始每 2 秒问一次。"""
+        """`:1496 loginQr`：向平台异步要一个二维码，主线程画出来，开始每 2 秒问一次。"""
         import panel_esports
 
+        self._timer.stop()
+        self._net.cancel()
         self._key = ""
         self.say(LOGIN_ASKING.format(name=self._name))
         module = panel_esports.LOGINS.get(self._platform)
@@ -542,34 +567,11 @@ class QrLoginDialog(QDialog):
             self.say(LOGIN_NO_QR.format(detail="这个平台没有扫码登录"))
             self.refresh.setVisible(True)
             return False
-        try:
-            found = module.start()
-        except Exception as error:  # noqa: BLE001  平台那边的错、二维码内容太长画不下：给一颗「换一个」
-            self.say(LOGIN_NO_QR.format(detail=error))
-            self.refresh.setVisible(True)
-            return False
-        if not found:
-            self.say(LOGIN_NO_QR.format(detail="这个平台没有扫码登录"))
-            self.refresh.setVisible(True)
-            return False
-        self._key = found.get("key") or ""
-        self.qr.setPixmap(qr_pixmap(found.get("url") or ""))
-        self.say(LOGIN_SCAN.format(name=self._name), qr=True)
-        self._timer.start()
-        return True
+        return self._net.submit(module.start, on_ok=self._on_qr_ready, on_err=self._on_qr_error,
+                                dedup=False, name=f"evo-qr-start-{self._platform}") is not None
 
-    def poll(self):
-        """`:1476 loginPoll`：扫了没有。"""
-        import panel_esports
-
-        module = panel_esports.LOGINS.get(self._platform)
-        if not self._key or module is None:
-            return ""
-        try:
-            found = module.poll(self._key)
-        except Exception:  # noqa: BLE001  问一次没问成就下一轮再问（网页那边 catch 里也是 setTimeout）
-            return ""
-        if not isinstance(found, dict):
+    def _on_poll_ready(self, key, found):
+        if not self._key or self._key != key or not isinstance(found, dict):
             return ""
         state = found.get("state")
         if state == "ok":
@@ -584,9 +586,24 @@ class QrLoginDialog(QDialog):
             self.say(LOGIN_EXPIRED if state == "expired" else LOGIN_FAILED, refresh=True)
         return state
 
+    def poll(self):
+        """`:1476 loginPoll`：后台异步问一次扫了没有，在途去重避免并发堆叠。"""
+        import panel_esports
+
+        module = panel_esports.LOGINS.get(self._platform)
+        key = self._key
+        if not key or module is None:
+            return ""
+        self._net.submit(lambda k=key: module.poll(k),
+                         on_ok=lambda found, k=key: self._on_poll_ready(k, found),
+                         on_err=lambda _err: None,
+                         dedup=True, name=f"evo-qr-poll-{self._platform}")
+        return ""
+
     def done_logged_in(self, name):
         """页面那侧知道登录好了（`asked_logout` 之外那一档：窗口登录回来也走这里）。"""
         self._timer.stop()
+        self._net.cancel()
         return self.say(LOGIN_DONE.format(name=name or f"{self._name}用户"), logout=True)
 
     def key(self):
@@ -594,10 +611,12 @@ class QrLoginDialog(QDialog):
 
     def hideEvent(self, event):
         self._timer.stop()
+        self._net.cancel()
         super().hideEvent(event)
 
     def closeEvent(self, event):
         self._timer.stop()
+        self._net.cancel()
         super().closeEvent(event)
 
     def apply_theme(self):
@@ -1345,8 +1364,11 @@ class EsportsWatchPage(_Themed, QWidget):
         那一支认 `page._rec_dialog`）。宿主那边只想接信号也行（返回的是那个框）。"""
         self.asked_recommend.emit()
         import qt_recommend
+        from shiboken6 import isValid
 
-        self._rec_dialog = None   # `open_dialog` 那一支读的是 `page._rec_dialog`
+        existing = getattr(self, "_rec_dialog", None)
+        if existing is not None and not isValid(existing):
+            self._rec_dialog = None
         return qt_recommend.open_dialog(self)
 
     def set_status(self, status):
