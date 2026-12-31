@@ -236,7 +236,7 @@ def widget_checks(page, out):
     out["准星和激光两个选择器"] = len(page.color_rows) == 2
     out["色板三个背景"] = len(A.SWATCH_BG) == 3
     page.set_data({"mouseSens": 1.7, "vsync": "三重缓冲", "fov": 100}, {"reticle": "#ff0000"},
-                  name="夜间方案", bindings="滚轮跳")
+                  name="夜间方案", bindings="滚轮跳", launch="-novid")
     app.processEvents()
     out["set_data 只填那三项"] = page.values() == {"fov": 100, "vsync": "三重缓冲", "mouseSens": 1.7}
     out["方案名填进去"] = page.plan_name.text() == "夜间方案"
@@ -262,6 +262,7 @@ def widget_checks(page, out):
     out["清空后没字段"] = page.values() == {}
     out["清空后颜色回默认"] = page.color_rows["reticle"].text() == A.COLOR_DEFAULT["reticle"]
     out["清空后清单是空串"] = page.output.toPlainText() == ""
+    out["清空后重置 _launch"] = page._launch == "" and page.current_plan()["plan"]["launch"] == ""
     page.preset.setCurrentIndex(0)
     # ⚠ 第 113 轮：`_apex_config_dialog.html` 那个确认框 + `qt_notices_small.ApexConfigDialog`
     # （第 22 轮写好、零个调用）—— 「应用到游戏」以前直接写盘
@@ -293,6 +294,13 @@ def widget_checks(page, out):
     page.export_plan(path=out_path)
     out["导出落文件"] = out_path.is_file() and A.FORMAT in out_path.read_text(encoding="utf-8")
     out["导出的是方案本体"] = json.loads(out_path.read_text(encoding="utf-8"))["name"] == "导出方案"
+    bad_export = _TMP / "no-such-dir" / "nested" / "out.json"
+    try:
+        bad_res = page.export_plan(path=bad_export)
+        out["导出失败捕获 OSError 并提示"] = bad_res == "" and "导出失败" in page.file_status.text()
+    except OSError:
+        out["导出失败捕获 OSError 并提示"] = False
+    out["页面已启用拖放接收"] = page.acceptDrops() is True
     drop_file = _TMP / "drop.json"
     drop_file.write_text(A.export_text({"name": "拖进来的"}), encoding="utf-8")
     mime = QMimeData()

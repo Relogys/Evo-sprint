@@ -608,6 +608,7 @@ class ApexSettingsPage(_Themed, QWidget):
     def __init__(self, parent=None):
         QWidget.__init__(self, parent)
         self.setObjectName("evoApexSettings")
+        self.setAcceptDrops(True)
         self.rows = {}
         self._titles = []  # 三列标题（GC 那个坑：不留引用会被连 frame 一起删掉）
         self._plans = []
@@ -984,6 +985,7 @@ class ApexSettingsPage(_Themed, QWidget):
     def clear_form(self):
         self.plan_name.clear()
         self.bindings.clear()
+        self._launch = ""
         for field in self.rows.values():
             field.set_value("")
         for key, picker in self.color_rows.items():
@@ -1033,7 +1035,11 @@ class ApexSettingsPage(_Themed, QWidget):
                                                         "JSON (*.json)")
             if not path:
                 return ""
-        Path(str(path)).write_text(text, encoding="utf-8", newline="\n")
+        try:
+            Path(str(path)).write_text(text, encoding="utf-8", newline="\n")
+        except OSError as exc:
+            self._file_say(f"导出失败：{exc}")
+            return ""
         self._file_say("已生成 JSON 方案文件")
         return text
 

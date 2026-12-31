@@ -1051,12 +1051,13 @@ class RowsCard(Card):
         else:
             view = weapon_rows(got, peek)
         if not view["all"]:
+            self.show_more(False)
             self.set_empty(card_empty(self._key))
             return view
         if view.get("podium"):
             self.podium = Podium(self, view["podium"], "legend" if self._key == "legends" else "combo")
             self.add(self.podium)
-            self.show_more(view["count"] > PEEK, view["count"])
+        self.show_more(view["count"] > PEEK, view["count"])
         for one in view["rest"]:
             self.rows.append(self._row(one))
         self.set_empty("")
@@ -1296,8 +1297,7 @@ class EveryonePage(_Themed, QScrollArea):
 
     def _locked(self):
         """数据满不满（不看 stack 索引——第 34 条坑的下半：`locked_shown()` 读的就是索引，会绕回来）。"""
-        return is_locked(self._data) or not (self._data.get("legends") or self._data.get("combos") or
-                                            self._data.get("weapons"))
+        return is_locked(self._data)
 
     def show_cards(self, _key=None):
         self._mode = "cards"
