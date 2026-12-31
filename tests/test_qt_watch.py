@@ -10,6 +10,7 @@
 renderCell、弹幕的飘字层）第 44 轮连播放器一起搬的时候再补。
 """
 
+import ctypes
 import os
 import pathlib
 import sys
@@ -23,6 +24,16 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "code"))
 import qt_guard  # noqa: F401  别弹浏览器（要赶在项目代码之前 import）
+
+if sys.platform != "win32":
+    if not hasattr(ctypes, "WinDLL"):
+        ctypes.WinDLL = mock.MagicMock(return_value=mock.MagicMock())
+    if not hasattr(ctypes, "windll"):
+        ctypes.windll = mock.MagicMock()
+    if not hasattr(ctypes, "WINFUNCTYPE"):
+        ctypes.WINFUNCTYPE = ctypes.CFUNCTYPE
+    sys.modules.setdefault("winreg", mock.MagicMock())
+    sys.modules.setdefault("msvcrt", mock.MagicMock())
 
 
 import qt_watch as W  # noqa: E402
@@ -95,7 +106,7 @@ def pinyin_checks():
     ck("sort_rows order 参数", W.sort_rows(["p1", "p2"], BY, lambda i: False, order=[9, 1]) is not None, True)
     ck("MAIN_FOLD", W.MAIN_FOLD, 4)
     ck("MAIN_MAX", W.MAIN_MAX, 24)
-    ck("STATUS_SECONDS", W.STATUS_SECONDS, 60_000)
+    ck("STATUS_SECONDS", W.STATUS_SECONDS, 60)
     ck("GRID_LABELS", W.GRID_LABELS, ("单屏", "双屏", "三屏", "四屏", "四宫格"))
     return report()
 
@@ -468,6 +479,48 @@ def lifecycle_and_guard_checks():
     return report()
 
 
+def test_twitch_message_tags_nick_and_action():
+    # 多标签 IRCv3 完整提取 color 与发送者昵称
+    line = "@badge-info=;badges=broadcaster/1;color=#1E90FF;display-name=Alice :alice!alice@alice.tmi.twitch.tv PRIVMSG #chan :hello world"
+    assert W.twitch_message(line) == ("#1E90FF", "hello world")
+
+    # 首个标签无等号时仍能完整读取后续 color 标签
+    line_flag = "@vip;color=#00FF7F :bob!bob@bob.tmi.twitch.tv PRIVMSG #chan :hi"
+    assert W.twitch_message(line_flag) == ("#00FF7F", "hi")
+
+    # 标签里 color 为空时按真实昵称哈希配色 而非空串
+    line_no_color = "@badge-info=;color=;display-name=Zed :zed!zed@zed.tmi.twitch.tv PRIVMSG #chan :yo"
+    color_got, text_got = W.twitch_message(line_no_color)
+    assert color_got == W.twitch_color({}, "zed")
+    assert text_got == "yo"
+
+    # /me 消息剥离 \x01ACTION ...\x01 外壳
+    line_me = "@color=#FF00AA :alice!alice@alice.tmi.twitch.tv PRIVMSG #chan :\x01ACTION waves hello\x01"
+    assert W.twitch_message(line_me) == ("#FF00AA", "waves hello")
+
+    # 非聊天行返回 (None, None)
+    assert W.twitch_message(":tmi.twitch.tv NOTICE #chan :msg") == (None, None)
+
+
+def test_tick_due_uses_seconds():
+    assert W.STATUS_SECONDS == 60
+    assert W.tick_due(NOW - 59, now=NOW, visible=True) is False
+    assert W.tick_due(NOW - 60, now=NOW, visible=True) is True
+    assert W.tick_due(NOW - 60, now=NOW, visible=False) is False
+
+
+def test_set_layout_focus_is_int_zero_when_first_slot_empty():
+    got = W.set_layout({0: None, 1: "p1"}, 2)
+    assert got["focus"] == 0
+    assert isinstance(got["focus"], int)
+
+
+def test_watch_suite_all_groups():
+    for func in (pinyin_checks, state_checks, dm_checks, lifecycle_and_guard_checks):
+        func()
+        assert _good == _total
+
+
 def main():
     good = 0
     total = 0
@@ -478,6 +531,11 @@ def main():
         print(f"  {_good} 条里过了 {_good} 条" if _good == _total else f"  ❌ {_good} / {_total}")
         good += _good
         total += _total
+    for extra in (test_twitch_message_tags_nick_and_action, test_tick_due_uses_seconds,
+                  test_set_layout_focus_is_int_zero_when_first_slot_empty):
+        extra()
+        good += 1
+        total += 1
     print(good, "/", total, "通过")
     return good == total
 

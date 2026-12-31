@@ -27,7 +27,145 @@ WebEngine）」，`qt_watch_player.WatchPlayer` 第 44 轮也留了 `set_video()
 
 from __future__ import annotations
 
-from PySide6.QtCore import QIODevice
+import threading
+
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QIODevice, QObject, Qt, Signal
+
+
+def _qt_valid(obj) -> bool:
+    if obj is None:
+        return True
+    if isinstance(obj, QObject):
+        return shiboken6.isValid(obj)
+    return True
+
+
+def _close_stream_result(got) -> None:
+    """释放过期或宿主已销毁的异步流结果 避免中继线程与句柄泄漏。"""
+    if not isinstance(got, tuple) or len(got) != 2:
+        return
+    device, relay = got
+    if device is not None:
+        try:
+            device.close()
+        except Exception:  # noqa: BLE001
+            pass
+    if relay is not None:
+        try:
+            relay.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class AsyncNetRunner(QObject):
+    """轻量级可取消后台网络执行器 经 QueuedConnection 将结果安全回传主线程。"""
+
+    _done = Signal(int)
+
+    def __init__(self, owner=None):
+        parent = owner if isinstance(owner, QObject) else None
+        super().__init__(parent)
+        self._owner = owner
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._busy_token = None
+        self._pending = {}
+        self._results = {}
+        self._done.connect(self._on_done, Qt.ConnectionType.QueuedConnection)
+        if isinstance(owner, QObject):
+            owner.destroyed.connect(lambda _obj=None: self.cancel())
+
+    def generation(self) -> int:
+        with self._lock:
+            return self._gen
+
+    def cancel(self) -> int:
+        """递增请求代数并释放尚未投递到主线程的过期结果。"""
+        with self._lock:
+            self._gen += 1
+            self._busy_token = None
+            self._pending.clear()
+            undelivered = list(self._results.values())
+            self._results.clear()
+            gen = self._gen
+        for result, error, on_stale in undelivered:
+            if on_stale is not None and error is None:
+                try:
+                    on_stale(result)
+                except Exception:  # noqa: BLE001
+                    pass
+        return gen
+
+    def submit(self, fn, on_ok=None, on_err=None, on_stale=None, *, dedup=False, name="evo-watch-net"):
+        with self._lock:
+            if dedup and self._busy_token is not None and self._busy_token == self._gen:
+                return None
+            self._gen += 1
+            token = self._gen
+            self._busy_token = token
+            self._pending[token] = (on_ok, on_err, on_stale)
+
+        def _worker():
+            result = None
+            error = None
+            try:
+                result = fn()
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+            stale = False
+            with self._lock:
+                if token != self._gen:
+                    stale = True
+                    self._pending.pop(token, None)
+                    if self._busy_token == token:
+                        self._busy_token = None
+                else:
+                    self._results[token] = (result, error, on_stale)
+            if stale or not shiboken6.isValid(self) or not _qt_valid(self._owner):
+                with self._lock:
+                    self._results.pop(token, None)
+                if on_stale is not None and error is None:
+                    try:
+                        on_stale(result)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+            try:
+                self._done.emit(token)
+            except RuntimeError:
+                with self._lock:
+                    self._results.pop(token, None)
+                if on_stale is not None and error is None:
+                    try:
+                        on_stale(result)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        threading.Thread(target=_worker, name=name, daemon=True).start()
+        return token
+
+    def _on_done(self, token: int) -> None:
+        with self._lock:
+            callbacks = self._pending.pop(token, None)
+            delivered = self._results.pop(token, None)
+            if self._busy_token == token:
+                self._busy_token = None
+            is_current = token == self._gen
+        if callbacks is None or delivered is None:
+            return
+        on_ok, on_err, on_stale = callbacks
+        result, error, _ = delivered
+        if not is_current or not shiboken6.isValid(self) or not _qt_valid(self._owner):
+            if on_stale is not None and error is None:
+                on_stale(result)
+            return
+        if error is not None:
+            if on_err is not None:
+                on_err(error)
+            return
+        if on_ok is not None:
+            on_ok(result)
 
 
 class StreamDevice(QIODevice):
@@ -46,6 +184,9 @@ class StreamDevice(QIODevice):
         self.open(QIODevice.ReadOnly)
 
     # ---------- QIODevice ----------
+    def isSequential(self) -> bool:
+        return True
+
     def readData(self, maxlen: int) -> bytes:
         """最多给 `maxlen` 个字节；不够就从生成器再要（`stream()` 一次给一块）。"""
         if maxlen <= 0:
@@ -133,8 +274,16 @@ def open_stream(player_id, slot="0", rate=None, on_event=None, on_quality=None):
     return StreamDevice(relay.stream(), relay), relay
 
 
+def _runner_for(host) -> AsyncNetRunner:
+    runner = getattr(host, "_watch_runner", None)
+    if runner is None or not shiboken6.isValid(runner):
+        runner = AsyncNetRunner(host)
+        host._watch_runner = runner  # noqa: SLF001
+    return runner
+
+
 def play(host, one, slot="0", rate=None, on_event=None):
-    """把 `host` 那个 `WatchPlayer` 接到 `one`（名单里那一位）上。返回接上了没有。
+    """把 `host` 那个 `WatchPlayer` 异步接到 `one`（名单里那一位）上。返回是否已受理。
 
     `one` 没有 `id`（主舞台那一路、或者名单没给全）就什么都不做。
     """
@@ -148,18 +297,34 @@ def play(host, one, slot="0", rate=None, on_event=None):
     #: 这一格是谁、第几格（`WatchPlayer.replay()` 换清晰度重开时照抄）
     host._watch_one = one  # noqa: SLF001
     host._watch_slot = slot  # noqa: SLF001
+    runner = _runner_for(host)
     picked = {}
-    got = open_stream(pid, slot=slot, rate=rate, on_event=on_event,
-                      on_quality=lambda items: picked.update(items=items))
-    if got is None:
-        host.set_source(None)
-        return False
-    # 这一路有哪些清晰度 → 控制条那一格（换一档就 `replay()` 重开）
-    if picked.get("items"):
-        host.set_quality(picked["items"], selected=str(rate or "") or saved_quality())
-    if isinstance(got, dict):  # 抖音：DIRECT，地址直接喂
-        host.set_source(QUrl(got["url"]))
-        return True
-    device, _relay = got
-    host.set_source(device)
-    return True
+    app = QCoreApplication.instance()
+    gui_thread = app.thread() if app is not None else None
+
+    def _work():
+        got = open_stream(pid, slot=slot, rate=rate, on_event=on_event,
+                          on_quality=lambda items: picked.update(items=items))
+        if isinstance(got, tuple) and len(got) == 2 and isinstance(got[0], QObject) and gui_thread is not None:
+            got[0].moveToThread(gui_thread)
+        return got
+
+    def _apply(got):
+        if not _qt_valid(host) or getattr(host, "_watch_id", None) != pid or getattr(host, "_watch_req", None) != token:
+            _close_stream_result(got)
+            return
+        if got is None:
+            host.set_source(None)
+            return
+        # 这一路有哪些清晰度 → 控制条那一格（换一档就 `replay()` 重开）
+        if picked.get("items"):
+            host.set_quality(picked["items"], selected=str(rate or "") or saved_quality())
+        if isinstance(got, dict):  # 抖音：DIRECT，地址直接喂
+            host.set_source(QUrl(got["url"]))
+            return
+        device, _relay = got
+        host.set_source(device)
+
+    token = runner.submit(_work, on_ok=_apply, on_stale=_close_stream_result, name=f"evo-watch-play-{slot}")
+    host._watch_req = token  # noqa: SLF001
+    return token is not None
