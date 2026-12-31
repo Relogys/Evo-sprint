@@ -59,6 +59,26 @@ def clean_link(link):
     return got if str(got).startswith("/") else None
 
 
+def internal_route(link):
+    """把 `/settings`、`/recordings?open=42` 这类站内地址拆成 `(页面键, open_id)`；不认的回 `(None, None)`。"""
+    got = clean_link(link)
+    if not got or is_external(got):
+        return None, None
+    from urllib.parse import parse_qs, urlsplit
+
+    import nav
+
+    parts = urlsplit(got)
+    if parts.scheme or parts.netloc:
+        return None, None
+    path = parts.path.rstrip("/") or "/"
+    page_key = {url: key for key, url in nav.PAGES_URL.items()}.get(path)
+    if not page_key:
+        return None, None
+    open_vals = parse_qs(parts.query).get("open")
+    return page_key, (open_vals[0] if open_vals else None)
+
+
 def link_text_of(kind):
     return LINK_TEXT.get(kind, LINK_FALLBACK)
 
@@ -161,12 +181,13 @@ def clear_texts(count):
     return {"title": CLEAR_TITLE, "desc": total_text(count), "button": CLEAR_BUTTON, "cancel": CLEAR_CANCEL}
 
 
-def page_data(rows=None, kind=None, total=None):
+def page_data(rows=None, kind=None, total=None, counts=None):
     """`page()` 那一整包：rows / kind / kinds / counts / total / unread / empty。"""
     got = allowed(kind)
     items = rows_view(rows)
     everything = rows or []
-    return {"rows": items, "kind": got, "kinds": dict(KINDS), "counts": counts_of(everything),
+    shown_counts = dict(counts) if counts is not None else counts_of(everything)
+    return {"rows": items, "kind": got, "kinds": dict(KINDS), "counts": shown_counts,
             "total": int(total if total is not None else len(everything)),
             "unread": sum(1 for one in items if not one.get("read")), "new_ids": unread_ids(items),
             "empty": empty_text(got)}
@@ -220,13 +241,13 @@ def live_page(kind=None, path=None):
     items = live_rows(LIST_LIMIT, got, path)
     everything = live_rows(MAX_ROWS, None, path)
     total = len(everything)
-    data = page_data(items, got, total)
+    data = page_data(items, got, total, counts=counts_of(everything))
     live_mark(data["new_ids"], path)  # 打开就算读过；侧边栏的数在这之后才算
     return data
 
 
 __all__ = ["KEEP_DAYS", "MAX_ROWS", "LIST_LIMIT", "KINDS", "KIND_ORDER", "LINK_TEXT", "LINK_FALLBACK", "ARROW",
-           "day_text", "when_text", "is_external", "clean_link", "link_text_of", "link_label", "row_view",
+           "day_text", "when_text", "is_external", "clean_link", "internal_route", "link_text_of", "link_label", "row_view",
            "rows_view", "kind_label", "kinds_items", "allowed", "counts_of", "empty_text", "total_text", "item_new",
            "item_has_body", "item_has_link", "unread_ids", "icon_name", "icon_paths", "head_text", "CLEAR_TITLE",
            "CLEAR_BUTTON", "CLEAR_CANCEL", "clear_texts", "page_data", "live_rows", "live_unread", "live_mark",
@@ -504,6 +525,7 @@ class ClearDialog(_Themed, QDialog):
 
     def confirm(self):
         self.confirmed.emit()
+        self.accept()
         return True
 
     def apply_theme(self):
@@ -663,7 +685,7 @@ class MessagesPage(_Themed, QScrollArea):
         self.picked_kind.emit(self._kind)
         return self._kind
 
-    def set_rows(self, rows=None, total=None):
+    def set_rows(self, rows=None, total=None, counts=None):
         got = [row_view(one) for one in (rows or [])]
         self.clear_rows()
         for one in got:
@@ -671,7 +693,7 @@ class MessagesPage(_Themed, QScrollArea):
         count = int(total if total is not None else len(got))
         self._total = count
         self.clear_button.setVisible(bool(count))
-        self.set_tab_counts(counts_of(got), total=count)
+        self.set_tab_counts(counts if counts is not None else counts_of(got), total=count)
         self.empty_title.setText(empty_text(self._kind))
         self.empty.setVisible(not got)
         self.empty_card.setVisible(not got)
@@ -745,7 +767,7 @@ def reload_page(page, kind=None):
     接「换 tab 重新取一遍」—— 一来二去无限递归。所以 kind 和 tab 的 `on` 直接摆。
     （`set_rows` 也不收 `kind`，签名是 `set_rows(rows, total)`。）"""
     data = live_page(kind)
-    page.set_rows(data["rows"], total=data["total"])
+    page.set_rows(data["rows"], total=data["total"], counts=data["counts"])
     page._kind = allowed(data["kind"])
     for key, button in page.tabs.items():
         button.setProperty("on", (key or None) == page._kind)
@@ -781,7 +803,7 @@ def open_messages(win):
         win.sidebar.set_unread(live_unread())
 
     def clear():
-        dialog = ClearDialog(page)
+        dialog = ClearDialog(page, count=page._total)
         dialog.apply_theme()
         done = []
 
@@ -799,13 +821,16 @@ def open_messages(win):
     def opened(data):
         link = clean_link((data or {}).get("link"))
         if link:
-            #: ⚠ 第 121 轮 ruff 报出来的：`QUrl` 这个模块里**从来没 import 过** ——
-            #: 玩家点一颗「详情 ↗」就走 `NameError: name 'QUrl' is not defined`
-            #: （信号处理里抛的，PySide6 只打一条栈、窗口不炸，所以一直没人发现）
-            from PySide6.QtCore import QUrl
-            from PySide6.QtGui import QDesktopServices
+            if is_external(link):
+                from PySide6.QtCore import QUrl
+                from PySide6.QtGui import QDesktopServices
 
-            QDesktopServices.openUrl(QUrl(link))
+                QDesktopServices.openUrl(QUrl(link))
+            else:
+                page_key, open_id = internal_route(link)
+                show_page = getattr(win, "show_page", None)
+                if page_key and callable(show_page):
+                    show_page(page_key, open_id=open_id)
             live_mark([str((data or {}).get("id"))])
             pick(page.kind())
         return link
