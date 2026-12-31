@@ -22,6 +22,8 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
+import time
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "code"))
@@ -31,7 +33,9 @@ os.environ["EVO_DATA_DIR"] = str(_TMP)
 import qt_guard  # noqa: F401  别弹浏览器（要赶在项目代码之前 import）
 
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
+from shiboken6 import isValid  # noqa: E402
 
 import qt_recommend as R  # noqa: E402
 
@@ -67,6 +71,12 @@ def logic_checks():
     d["link_problem 空地址是 url 那一格"] = R.link_problem("")[0] == "url"
     d["link_problem 认出来是空"] = R.link_problem("https://live.bilibili.com/12345")[0] == ""
     d["理由空那句"] = R.reason_error("", "") == "写一句推荐理由"
+    d["reason_error 不误把 blocked 键名当禁词"] = (
+        R.reason_error("https://live.bilibili.com/12345", "good words") == ""
+        and R.reason_error("https://live.bilibili.com/12345", "no link here") == "")
+    d["reason_error 带真实网址仍拦截"] = (
+        R.reason_error("https://live.bilibili.com/12345", "看 https://live.bilibili.com/12345")
+        == R.blocked()["link"])
     d["平台空那句"] = R.platform_error("") == R.ERR_NO_PLATFORM == "选一下在哪个平台直播"
     d["form_error 先查地址"] = R.form_error("", "", "")[0] == "url"
     d["counters 没空格"] = R.counters("ab", "cd") == ("2/1000", "2/100")
@@ -113,6 +123,76 @@ def dialog_checks():
     d["空着提交回第一格错"] = dlg.fill().step(0) == 0 and dlg.send() == 0
     d["主题刷一遍"] = dlg.apply_theme() is dlg
     d["那颗 done_label 不遮 done()"] = callable(getattr(dlg, "done"))
+    # 表单级错误仅写入 self.err 且不把 url 标为无效
+    dlg.show_error("网络失败")
+    d["表单级错误只显示在 self.err"] = (
+        dlg.err.text() == "网络失败" and not dlg.err.isHidden()
+        and all(w.text() == "" and w.isHidden() for w in (dlg.url_err, dlg.platform_err, dlg.reason_err)))
+    d["表单级错误不污染 url 无效态"] = dlg.url.accessibleDescription() == R.URL_PLACEHOLDER
+    dlg.show_error(R.ERR_NO_URL, "url")
+    d["url 字段错误才写无效态"] = (
+        dlg.url_err.text() == R.ERR_NO_URL and not dlg.url_err.isHidden()
+        and dlg.err.isHidden() and dlg.url.accessibleDescription() == f"{R.ERR_NO_URL}（无效）")
+    dlg.show_error("")
+    # 异步 send 不阻塞主线程 且在途防重入
+    started = threading.Event()
+    gate = threading.Event()
+    calls = []
+    orig_create = R.create
+
+    def fake_create(url, kind, platform, reason):
+        calls.append((url, kind, platform, reason))
+        started.set()
+        gate.wait(2.0)
+        return {"ok": True}
+
+    R.create = fake_create
+    try:
+        dlg.fill("https://live.bilibili.com/12345", "streamer", "bilibili", "技术很好")
+        t0 = time.monotonic()
+        step_now = dlg.send()
+        elapsed = time.monotonic() - t0
+        entered = started.wait(1.0)
+        dlg.send()
+        gate.set()
+        deadline = time.monotonic() + 1.5
+        while dlg.stack.currentIndex() != 2 and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+    finally:
+        gate.set()
+        R.create = orig_create
+    d["send 不阻塞主线程并立刻切忙碌页"] = step_now == 1 and elapsed < 0.2 and entered
+    d["send 在途防重入且完成后进收到页"] = len(calls) == 1 and dlg.stack.currentIndex() == 2
+    # 关闭销毁与 open_dialog 清理及在途关闭安全
+    host = QWidget()
+    dlg2 = R.open_dialog(host)
+    d["弹窗启用 WA_DeleteOnClose"] = dlg2.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    gate2 = threading.Event()
+    started2 = threading.Event()
+    R.create = lambda *a: (started2.set(), gate2.wait(2.0), {"ok": False, "error": "超时"})[2]
+    try:
+        dlg2.fill("https://live.bilibili.com/12345", "streamer", "bilibili", "解说好")
+        dlg2.send()
+        started2.wait(1.0)
+        dlg2.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+        deleted_after_close = (not isValid(dlg2)) and host._rec_dialog is None
+        gate2.set()
+        time.sleep(0.05)
+        app.processEvents()
+    finally:
+        gate2.set()
+        R.create = orig_create
+    d["关闭后触发销毁并清理宿主引用"] = deleted_after_close
+    dlg3 = R.open_dialog(host)
+    d["销毁后再次 open_dialog 正常重建"] = isValid(dlg3) and host._rec_dialog is dlg3
+    dlg3.close()
+    dlg.close()
+    host.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
     return d
 
 

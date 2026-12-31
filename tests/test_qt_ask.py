@@ -595,6 +595,56 @@ def widget_checks(out):
             d["自动检查 顺手查一次"] = "check" in calls
     with patched(app_settings, "set_value", lambda *a, **k: calls.append(("bad", a))):
         d["认不出的键"] = A.answer("没有这个东西", True)["ok"] is False
+    # 动态多步续查：连续推进多条 ask_pending() 项 不提前关闭
+    queue = [("update_auto", {}), ("autostart", {"snoozed": False}), ("telemetry", {})]
+    dyn_done = []
+
+    def fake_pending(conn=None):
+        return [queue[0]] if queue else []
+
+    def fake_answer(key, value, conn=None, question=None):
+        if queue and queue[0][0] == key:
+            queue.pop(0)
+        return {"ok": True, "note": ""}
+
+    with patched(A, "ask_pending", fake_pending), patched(A, "answer", fake_answer):
+        dyn = A.AskDialog(conn=conn2)
+        dyn.asked_done.connect(lambda: dyn_done.append(True))
+        step1 = dyn.current_key()
+        dyn._cards["update_auto"].answer(True)
+        step2 = dyn.current_key()
+        done_mid1 = bool(dyn_done)
+        dyn._cards["autostart"].answer(A.AUTOSTART_LATER)
+        step3 = dyn.current_key()
+        done_mid2 = bool(dyn_done)
+        dyn._cards["telemetry"].answer(False)
+        done_end = bool(dyn_done)
+        dyn.close()
+    d["动态模式连续推进多条引导项"] = (
+        (step1, step2, step3) == ("update_auto", "autostart", "telemetry")
+        and not done_mid1 and not done_mid2 and done_end)
+    # 写回失败返回相同键时防死循环直接结束
+    loop_done = []
+    with patched(A, "ask_pending", lambda conn=None: [("update_auto", {})]), \
+            patched(A, "answer", lambda *a, **k: {"ok": False, "note": ""}):
+        loop_dlg = A.AskDialog(conn=conn2)
+        loop_dlg.asked_done.connect(lambda: loop_done.append(True))
+        loop_dlg._cards["update_auto"].answer(True)
+        loop_cards = len(loop_dlg._cards)
+        loop_dlg.close()
+    d["写回失败返回重复键不死循环"] = bool(loop_done) and loop_cards == 1
+    # old_data 会触发重启 不续查后续项
+    old_queue = [("old_data", {"version": "0.1", "games": 1, "packs": 0}), ("update_auto", {})]
+    old_done = []
+    with patched(A, "ask_pending", lambda conn=None: [old_queue[0]] if old_queue else []), \
+            patched(A, "answer", lambda key, *a, **k: (old_queue.pop(0) if old_queue and old_queue[0][0] == key else None,
+                                                       {"ok": True, "note": ""})[1]):
+        old_dlg = A.AskDialog(conn=conn2)
+        old_dlg.asked_done.connect(lambda: old_done.append(True))
+        old_dlg._cards["old_data"].answer(True)
+        old_has_next = "update_auto" in old_dlg._cards
+        old_dlg.close()
+    d["old_data 答完不续查直接结束"] = bool(old_done) and not old_has_next
     return report(d)
 
 

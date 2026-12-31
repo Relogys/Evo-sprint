@@ -270,6 +270,37 @@ def banner_checks():
     out["从 flash 回到 phase：主句不带着上一条"] = bar.text.text() == (
         "Evo 有新版本 0.9.0，你现在用的是 0.8.7")
     out["换主题不炸"] = bar.apply_theme() is bar and bar.icon.pixmap().width() >= 0
+    # Progress 轨道几何同步与忙碌态缩放不塌陷
+    host = QWidget()
+    prog = U.Progress(host)
+    host.show()
+    prog.resize(320, U.BAR_H)
+    app.processEvents()
+    prog.set_percent(50)
+    out["Progress 320px 下轨道与进度条几何同步"] = (
+        prog._track.width() == 320 and prog._track.height() == U.BAR_H
+        and prog._bar.width() == 160 and prog._bar.height() == U.BAR_H)
+    prog.set_busy(True)
+    prog.resize(240, U.BAR_H)
+    app.processEvents()
+    out["Progress 忙碌态缩放保持比例不塌陷"] = (
+        prog._track.width() == 240 and prog._bar.width() == int(240 * 0.35))
+    prog.resize(0, U.BAR_H)
+    app.processEvents()
+    out["Progress 宽度为 0 时非负夹紧"] = prog._track.width() == 0 and prog._bar.width() == 0
+    host.deleteLater()
+    # _show_result 隐藏进度条清空文字并绘制结果图标
+    fresh = U.UpdateBanner()
+    fresh.set_state(None, NOW, None, {"ok": True, "version": "0.9.0"})
+    out["结果页首次展示隐藏进度条并绘制图标"] = (
+        fresh.progress.isHidden() and fresh.progress_label.isHidden()
+        and fresh.progress_label.text() == "" and not fresh.icon.pixmap().isNull())
+    bar.set_state(job("downloading", percent=60, done_mb=10, total_mb=20), NOW, OFFER)
+    bar.set_state(None, NOW, None, {"ok": True, "version": "0.9.0"})
+    out["下载态切结果页隐藏进度条并清空进度文字"] = (
+        bar.progress.isVisible() is False and bar.progress_label.isVisible() is False
+        and bar.progress_label.text() == "")
+    fresh.deleteLater()
     bar.deleteLater()
     return out
 
