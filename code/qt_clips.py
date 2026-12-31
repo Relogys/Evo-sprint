@@ -430,7 +430,7 @@ def check_pieces(pieces, duration, max_pieces=EDIT_MAX_PIECES, min_seconds=EDIT_
     out = {"count": len(got), "max": int(max_pieces), "min_seconds": float(min_seconds), "too_long": False,
             "too_short": None, "total": 0.0, "ok": True}
     for index, one in enumerate(got):
-        length = float((one or {}).get("end", 0)) - float((one or {}).get("start", 0))
+        length = float((one or {}).get("end") or 0) - float((one or {}).get("start") or 0)
         out["total"] += max(0.0, length)
         if length < float(min_seconds):
             out["too_short"] = index
@@ -465,8 +465,8 @@ def foot_state(pieces):
 def piece_view(one, index):
     """列表里一行（模板 78 行那个 `<ol>`，一项一段）。"""
     got = one or {}
-    start = float(got.get("start", 0))
-    end = float(got.get("end", 0))
+    start = float(got.get("start") or 0)
+    end = float(got.get("end") or 0)
     return {"index": index, "label": piece_label(index), "start": start, "end": end,
             "seconds": max(0.0, end - start), "start_text": seconds_text(start), "end_text": seconds_text(end),
             "range": f"{seconds_text(start)}–{seconds_text(end)}"}
@@ -606,7 +606,10 @@ __all__ = ["CLIPS_TITLE", "CLIPS_EDITED_TITLE", "CLIP_NOW_TAG", "CLIP_RANGE_TAIL
            "clips_view", "constants", "keep_labels", "check_pieces_real", "snap_real", "is_clip", "is_edit"]
 
 # ---------- Qt 那一半 ----------
-from PySide6.QtCore import Signal
+import threading
+
+import shiboken6
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 import qt_theme
@@ -728,7 +731,7 @@ class ClipTile(QPushButton):
         self.duration.setText(self._data.get("clock") or "")
         self.name.setText(self._data.get("name") or "")
         self.line.setText(self._data.get("line") or "")
-        self.kinds.setText(" ".join(SR_KINDS.get(css, css) for css in self._data.get("kinds") or []))
+        self.kinds.setText(" ".join(kind_name(css) for css in self._data.get("kinds") or []))
         self._fill_icons()
         self.now.setVisible(self._data.get("now") is True)
         return self._data
@@ -790,11 +793,14 @@ class ClipsCard(_Themed, QFrame):
     #: ⚠ 第 130 轮：合并导出（`merge.html:146-168` 那个 fetch 的壳里版）。外面不接就走
     #: `highlights.merge_clips()` 那条本地的路
     merged = Signal(list)
+    _merge_done = Signal(object, object, object)
 
     def __init__(self, parent=None, clips=None, can_save=True, saved_auto=False, clip_note=None, current_id=None,
                  merge_max=None):
         QFrame.__init__(self, parent if isinstance(parent, QWidget) else None)
         self.setObjectName("evoClips")
+        self._merge_thread = None
+        self._merge_done.connect(self._on_merge_done, Qt.ConnectionType.QueuedConnection)
         self._clips = list(clips or [])
         self._current = current_id
         self._can_save = bool(can_save)  # 存住：从 button.isEnabled() 反推会粘住上一步（第 33 轮踩）
@@ -1081,27 +1087,46 @@ class ClipsCard(_Themed, QFrame):
         """`merge.html:146-168` 那个 fetch → `panel_recordings.py:1325` 的壳里等价物。"""
         if self._busy or len(self._picked) < 2:
             return []
+        paths = self._paths(self._picked)
+        if not paths:
+            self._err(MERGE_MISSING)
+            return []
         self._busy = True
         self._err("")
         self._render_merge()
-        try:
-            paths = self._paths(self._picked)
-            if not paths:
-                self._err(MERGE_MISSING)
-                return []
-            import highlights  # noqa: PLC0415
-            import panel_recordings as PR  # noqa: PLC0415
+        snapshot = list(paths)
 
-            #: `panel_recordings.py:1348` 那个 `_ffmpeg()`（`highlights` 自己没有那个函数）
-            out = highlights.merge_clips(PR._ffmpeg(), paths, log=lambda line: None)
+        def run():
+            out = None
+            err = None
+            try:
+                import highlights  # noqa: PLC0415
+                import panel_recordings as PR  # noqa: PLC0415
+
+                #: `panel_recordings.py:1348` 那个 `_ffmpeg()`（`highlights` 自己没有那个函数）
+                out = highlights.merge_clips(PR._ffmpeg(), snapshot, log=lambda line: None)
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+            try:
+                if shiboken6.isValid(self):
+                    self._merge_done.emit(snapshot, out, err)
+            except RuntimeError:
+                pass
+
+        worker = threading.Thread(target=run, daemon=True, name="evo-clips-merge")
+        self._merge_thread = worker
+        worker.start()
+        return snapshot
+
+    def _on_merge_done(self, paths, out, err):
+        if not shiboken6.isValid(self):
+            return
+        self._busy = False
+        if err is not None:
+            self._err(err)
+        self._render_merge()
+        if err is None:
             self.merged.emit([str(one) for one in paths])
-            return [str(out)] if out else []
-        except Exception as exc:                                  # noqa: BLE001
-            self._err(str(exc))
-            return []
-        finally:
-            self._busy = False
-            self._render_merge()
 
     def _paths(self, keys):
         """`panel_recordings.py:1341-1346` 那个 `resolve(rid)`：id → 真路径。
@@ -1111,7 +1136,14 @@ class ClipsCard(_Themed, QFrame):
         got = {}
         for index in range(len(self._clips)):
             got[self._clip_key(index)] = (self._clips[index] or {}).get("path")
-        return [got.get(str(one)) or "" for one in keys]
+        out = []
+        for one in keys:
+            raw = got.get(str(one))
+            path = str(raw).strip() if raw is not None else ""
+            if not path:
+                return []
+            out.append(path)
+        return out
 
     def set_merge_note(self, clip_note):
         """`:1353` 那句合并好了（外面塞回 `note` 那一格）。"""
@@ -1224,6 +1256,7 @@ class NudgeGroup(QFrame):
     def __init__(self, parent=None, group="起点", which="start"):
         QFrame.__init__(self, parent if isinstance(parent, QWidget) else None)
         self.setObjectName("evoNudgeGroup")
+        self._which = which
         box = QHBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(4)
@@ -1247,7 +1280,7 @@ class NudgeGroup(QFrame):
         #: 已经念了，补 accessibleDescription 报快捷键（title 是 aria-label 等价，
         #: description 报快捷键）
         button.setAccessibleDescription(title)
-        button.clicked.connect(lambda _c=False, k=key: self.nudged.emit(which_of(key), k))
+        button.clicked.connect(lambda _c=False, k=key: self.nudged.emit(self._which, k))
         box.addWidget(button)
         return button
 
@@ -1470,8 +1503,10 @@ class EditPanel(_Themed, QFrame):
             return None
         self.no.setText(str(index + 1))
         self.zoom_label.setText(piece_label(index + 1))
-        self.zoom_range.setText(f"{seconds_text(got['start'])}–{seconds_text(got['end'])}")
-        self.zoom_span.setText(f"{float(got['end']) - float(got['start']):.1f} {EDIT_ZOOM_SPAN_TAIL}")
+        start = float(got.get("start") or 0)
+        end = float(got.get("end") or 0)
+        self.zoom_range.setText(f"{seconds_text(start)}–{seconds_text(end)}")
+        self.zoom_span.setText(f"{end - start:.1f} {EDIT_ZOOM_SPAN_TAIL}")
         self.zoom.setVisible(True)
         return got
 
