@@ -7,10 +7,13 @@
 `FAIL` 上次同步炸了。
 """
 
+import base64
 import os
 import pathlib
 import sys
 import tempfile
+import threading
+import time
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "code"))
@@ -20,6 +23,8 @@ os.environ["EVO_DATA_DIR"] = str(_TMP)
 import qt_guard  # noqa: F401  别弹浏览器（要赶在项目代码之前 import）
 
 
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtGui import QImage  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import qt_cloud as K  # noqa: E402
@@ -42,6 +47,28 @@ def report(d):
         print(f"  {'✅' if value else '❌'} {key}")
     print(f"{ok} / {len(d)} 通过")
     return ok == len(d)
+
+
+def wait_until(cond, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if cond():
+            return True
+        time.sleep(0.01)
+    app.processEvents()
+    return bool(cond())
+
+
+def make_png_b64():
+    from PySide6.QtCore import QBuffer, QIODevice
+
+    img = QImage(16, 16, QImage.Format.Format_RGBA8888)
+    img.fill(0xFF112233)
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG")
+    return base64.b64encode(bytes(buf.data())).decode("ascii")
 
 
 # ---------- ① view ----------
@@ -302,23 +329,27 @@ def dialog_checks():
                                      '<rect width="37" height="37" fill="#fff"/></svg>'})
     out["feed_bind 画 svg"] = d2.qr.pixmap() is not None and not d2.qr.pixmap().isNull()
     out["_db 收下了"] = d2._db == "__nope__.db"
-    # `_on_poll`：只在二维码那一屏问；没绑上不动，绑上了切 step
+    # `_on_poll`：只在二维码那一屏问；没绑上不动，绑上了切 step（后台线程异步问）
     calls = []
     d2._poll_real = K.check_bind
     d3 = K.BindDialog(None, K.cloud_view(BOUND))
     d3.start()
+    d3._poll.stop()
     calls.clear()
     K.check_bind = lambda _p=None: calls.append(_p) or {"bound": False}
     d3._on_poll()
+    wait_until(lambda: len(calls) == 1 and not d3._polling)
     out["poll 问了"] = len(calls) == 1
     out["没绑上不动"] = d3.step() == K.STEP_QR
     K.check_bind = lambda _p=None: {"bound": True, "old_count": 3}
     d3._on_poll()
-    out["绑上了问一次就停"] = d3.left() == 300 and calls == [None]
+    wait_until(lambda: d3.step() == K.STEP_OLD)
+    out["绑上了问一次就停"] = d3.left() == 300 and calls == [None] and not d3._poll.isActive()
     K.check_bind = d2._poll_real
     n_calls = len(calls)
     d3.set_step(K.STEP_EXPIRED)
     d3._on_poll()
+    app.processEvents()
     out["poll 过期那屏不问"] = len(calls) == n_calls and d3.step() == K.STEP_EXPIRED
     out["feed_check 回 old_count"] = K.feed_check(d3, {"bound": True, "old_count": 3})["old_count"] == 3
 
@@ -380,9 +411,95 @@ def lifecycle_checks():
     return out
 
 
+def qr_and_async_checks():
+    """A 类 Red-on-base 契约测试：Base64 解码、指引显隐、retry 信号、后台轮询防重入、WA_DeleteOnClose。"""
+    out = {}
+    png_b64 = make_png_b64()
+
+    # 1. 合法 Base64 PNG（裸串与 data URI 前缀）解码为非空 QPixmap
+    d1 = K.BindDialog(view=K.cloud_view(GUEST))
+    d1.feed_bind({"ok": True, "image": png_b64, "code": "A1", "expires_in": 300})
+    out["合法 Base64 PNG 解码非空"] = d1.qr.pixmap() is not None and not d1.qr.pixmap().isNull()
+
+    d1_uri = K.BindDialog(view=K.cloud_view(GUEST))
+    d1_uri.feed_bind({"ok": True, "image": f"data:image/png;base64,{png_b64}", "code": "A2", "expires_in": 300})
+    out["data URI 前缀 Base64 解码非空"] = d1_uri.qr.pixmap() is not None and not d1_uri.qr.pixmap().isNull()
+
+    # 2. 非法/损坏 Base64 不崩溃并显示重试提示
+    d_bad = K.BindDialog(view=K.cloud_view(GUEST))
+    d_bad.feed_bind({"ok": True, "image": "!!!not-valid-base64!!!", "code": "BAD", "expires_in": 300})
+    out["损坏 Base64 显示错误与重试按钮"] = (
+        not d_bad.error.isHidden() and bool(d_bad.error.text()) and "retry" in d_bad.visible_actions()
+    )
+
+    # 3. set_step 仅在二维码步骤显示扫码指引与警告
+    d_step = K.BindDialog(view=K.cloud_view(GUEST))
+    d_step.feed_bind({"ok": True, "svg": "<svg/>", "code": "S1", "expires_in": 300})
+    d_step.set_step(K.STEP_QR)
+    qr_howto_vis = any(not lbl.isHidden() for lbl in d_step.howto_lines_labels)
+    qr_warn_vis = not d_step.warn.isHidden()
+    d_step.set_step(K.STEP_EXPIRED)
+    exp_howto_hidden = all(lbl.isHidden() for lbl in d_step.howto_lines_labels) and d_step.warn.isHidden()
+    d_step.set_step(K.STEP_OLD)
+    old_howto_hidden = all(lbl.isHidden() for lbl in d_step.howto_lines_labels) and d_step.warn.isHidden()
+    d_step.set_step(K.STEP_DONE)
+    done_howto_hidden = all(lbl.isHidden() for lbl in d_step.howto_lines_labels) and d_step.warn.isHidden()
+    out["set_step 仅二维码步骤显示指引"] = qr_howto_vis and qr_warn_vis and exp_howto_hidden and old_howto_hidden and done_howto_hidden
+
+    # 4. act("retry") 发射重新拉码信号
+    retried = []
+    d_step.asked_retry.connect(lambda: retried.append(True))
+    d_step.act("retry")
+    out["act(retry) 发射 asked_retry"] = retried == [True] and d_step.step() == K.STEP_QR
+
+    # 5. _on_poll 在后台线程运行、防重入，窗口关闭后在途回调静默丢弃
+    main_tid = threading.get_ident()
+    poll_tids = []
+    started = threading.Event()
+    release = threading.Event()
+    real_check = K.check_bind
+
+    def slow_check(_db=None):
+        poll_tids.append(threading.get_ident())
+        started.set()
+        release.wait(timeout=2.0)
+        return {"bound": True, "old_count": 2}
+
+    try:
+        K.check_bind = slow_check
+        d_poll = K.BindDialog(view=K.cloud_view(GUEST))
+        d_poll.show()
+        d_poll.start()
+        d_poll._poll.stop()
+        d_poll._on_poll()
+        got_started = started.wait(timeout=1.0)
+        # 在途期间再次调用应防重入
+        d_poll._on_poll()
+        out["poll 在非主线程执行且防重入"] = got_started and len(poll_tids) == 1 and poll_tids[0] != main_tid
+        # 关闭窗口后释放后台请求，回调静默丢弃不切步骤
+        d_poll.close()
+        app.processEvents()
+        release.set()
+        time.sleep(0.05)
+        app.processEvents()
+        out["关闭后在途 poll 回调静默丢弃"] = d_poll.step() == K.STEP_QR
+    finally:
+        K.check_bind = real_check
+
+    # 6. open_bind / open_unbind 设置 WA_DeleteOnClose
+    b_dlg = K.open_bind(None, K.cloud_view(GUEST))
+    u_dlg = K.open_unbind(None)
+    out["open_bind 设置 WA_DeleteOnClose"] = b_dlg.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    out["open_unbind 设置 WA_DeleteOnClose"] = u_dlg.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    b_dlg.close()
+    u_dlg.close()
+    app.processEvents()
+    return out
+
+
 groups = (("view_checks", view_checks), ("step_checks", step_checks),
           ("card_checks", card_checks), ("dialog_checks", dialog_checks),
-          ("lifecycle_checks", lifecycle_checks))
+          ("lifecycle_checks", lifecycle_checks), ("qr_and_async_checks", qr_and_async_checks))
 def main():
     good = total = 0
     for name, func in groups:
