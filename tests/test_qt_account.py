@@ -18,10 +18,13 @@
 登录态不真登录：`panel_account.me_view` 换成一个返回假 me 的函数（临时 `EVO_DATA_DIR`，
 `account.state()` 本来就读不到东西）。
 """
+import base64
 import os
 import pathlib
 import sys
 import tempfile
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
@@ -32,6 +35,8 @@ os.environ["EVO_DATA_DIR"] = str(_TMP)
 import qt_guard  # noqa: F401  别弹浏览器（要赶在项目代码之前 import）
 
 
+from PySide6.QtCore import QBuffer, QIODevice, Qt  # noqa: E402
+from PySide6.QtGui import QImage  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QVBoxLayout  # noqa: E402
 
 import account  # noqa: E402
@@ -57,6 +62,26 @@ def report(d):
         print(f"  {'✅' if value else '❌'} {key}")
     print(f"{ok} / {len(d)} 通过")
     return ok == len(d)
+
+
+def wait_until(cond, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if cond():
+            return True
+        time.sleep(0.01)
+    app.processEvents()
+    return bool(cond())
+
+
+def make_png_b64():
+    img = QImage(16, 16, QImage.Format.Format_RGBA8888)
+    img.fill(0xFF224466)
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG")
+    return base64.b64encode(bytes(buf.data())).decode("ascii")
 
 
 # ---------- 夹具 ----------
@@ -188,16 +213,20 @@ def cloud_card_checks():
     with patched(qt_cloud, "start_bind", lambda db: {"error": "没网"}), \
             patched(qt_cloud, "sync_now", lambda db: True), \
             patched(qt_cloud, "answer_old", lambda on, db: True), \
-            patched(qt_cloud, "do_unbind", lambda db: {"ok": True}):
+            patched(qt_cloud, "do_unbind", lambda db: True):
         box = page._cloud_bind()
+        wait_until(lambda: bool(box.error.text()))
         out["绑定开对话框"] = box is not None and box.windowTitle() != ""
-        out["领不到码有一句"] = bool(box.error_label.text()) if hasattr(box, "error_label") else True
+        out["领不到码有一句"] = bool(box.error.text())
         out["立即同步回真值"] = page._cloud_sync() is True
         unbind = page._cloud_unbind()
         out["解绑开确认框"] = unbind is not None and "解绑" in unbind.windowTitle()
         out["只传以后的"] = page._cloud_answer(True) is True
         out["也传上去"] = page._cloud_answer(False) is True
         out["_cloud_db 是这份库"] = page._cloud_db() == str(pathlib.Path(A._db_file(conn)))
+        box.close()
+        unbind.close()
+        app.processEvents()
     #: `defer=True` 那条路也要有（`qt_app._account_page()` 挂的就是这一支）
     later = shown(A.AccountPage(conn, defer=True))
     out["defer 那条路也有"] = getattr(later, "cloud_card", None) is not None
@@ -280,6 +309,7 @@ def widget_checks():
     # 发送验证码 → 换到验证码那一半
     with patched(account, "send_code", lambda email, **kw: 60):
         page._send_code("12345678@qq.com")
+        wait_until(lambda: page.account.login.code_half.isVisible())
     out["发验证码：换到验证码那一半"] = page.account.login.code_half.isVisible() \
         and page.account.login.sent.text() == "已发到 12345678@qq.com，10 分钟内有效。没收到的话看看垃圾邮件"
     page.account.login.show_mail()
@@ -437,6 +467,7 @@ def widget_checks():
     with patched(account, "set_nickname", lambda text, **kw: dict(ME, nickname=text)), asks() as boxes:
         page6.account.nick.setText("Dogga2")
         page6._confirm_nick("Dogga2")
+        wait_until(lambda: page6.note_text() == "已保存：Dogga2")
     out["昵称确认：改成「X」？ + 30 天那句"] = boxes and boxes[0]["title"] == "改成「Dogga2」？" \
         and "之前不能再改" in boxes[0]["text"]
     out["昵称确认：保存后 note"] = page6.note_text() == "已保存：Dogga2"
@@ -445,23 +476,27 @@ def widget_checks():
     with patched(account, "logout", lambda: True), patched(cloud_backup, "clear_last", lambda: None), \
             patched(panel_account, "me_view", lambda: None):
         page7.account.logout_row.actions.findChild(QPushButton).click()
+        wait_until(lambda: page7.note_text() == A.SENT_LOGOUT_FULL)
     out["退出登录：note + 整卡换回没登录"] = page7.note_text() == A.SENT_LOGOUT_FULL \
         and page7.account.who.text() == A.HERO_GUEST
     # ---------- 登录（验证码两步走完）----------
     conn8, page8 = guest_page("login")
     with patched(account, "send_code", lambda email, **kw: 60):
         page8._send_code("12345678@qq.com")
+        wait_until(lambda: not page8.account.login.mail_half.isVisible())
     out["登录第一步：邮箱那半收起"] = not page8.account.login.mail_half.isVisible()
     with patched(account, "login", lambda email, code, nickname=None: dict(ME)), \
             patched(panel_account, "me_view", lambda: dict(ME)):
         page8.account.login.code.setText("123456")
         page8._login("12345678@qq.com", "123456")
+        wait_until(lambda: page8.note_text() == "已登录：Dogga")
     out["登录第二步：整页换进 + note 已登录"] = page8.account.who.text() == "Dogga" \
         and page8.note_text() == "已登录：Dogga"
     # ---------- 立即备份 ----------
     conn9, page9 = signed_page("backup")
     with patched(cloud_backup, "backup_now", lambda force=False, db_path=None: {"matches": 20, "size": 123 * 1024}):
         page9.backup_card.last_row.actions.findChild(QPushButton).click()
+        wait_until(lambda: "已备份：20 局" in page9.note_text())
     out["立即备份：note 已备份 + 备份卡那行"] = page9.note_text() == "已备份：20 局，123.0 KB" \
         and page9.backup_card.last_row.desc.text() == "今天 18:07 · 20 局" or "已备份：20 局" in page9.note_text()
     # ---------- 恢复弹窗 ----------
@@ -473,6 +508,7 @@ def widget_checks():
     dialog = page10.restore_dialog
     with patched(cloud_backup, "list_backups", lambda: backups):
         page10._open_restore()
+        wait_until(lambda: dialog.table.model().rowCount() == 2)
     out["恢复弹窗：两行 + 选中第一份 + 状态选一份"] = dialog.table.model().rowCount() == 2 \
         and dialog.picked()["title"] == "笔记本（这台电脑）" and dialog.status.text() == A.RESTORE_PICKED
     out["恢复弹窗：选了第一份就亮"] = dialog.replace_btn.isEnabled() and dialog.merge_btn.isEnabled()
@@ -480,10 +516,12 @@ def widget_checks():
         and dialog.table.model().rows[1]["title"] == A.RESTORE_DEVICE
     with patched(cloud_backup, "merge", lambda device, day, db_path=None: {"matches": 5}):
         page10._restore("PC-A", "2026-12-20", "merge")
+        wait_until(lambda: "已合并：加进来" in page10.note_text())
     out["恢复：合并进来 → note"] = "已合并：加进来" in page10.note_text() or page10.note_text() != ""
     with patched(cloud_backup, "restore", lambda device, day, db_path=None: {"matches": 20, "saved": "evo.db.bak-x"}), \
             asks(QMessageBox.StandardButton.Ok):
         page10._restore("PC-A", "2026-12-20", "replace")
+        wait_until(lambda: "已从云端恢复 20 局" in page10.note_text())
     out["恢复：整份换成这份 → note"] = "已从云端恢复 20 局" in page10.note_text()
     empty = A.RestoreDialog()
     empty.set_totals(3)
@@ -493,6 +531,8 @@ def widget_checks():
     # ---------- 换邮箱弹窗 ----------
     dlg = page10.email_dialog
     dlg.set_me(ME)
+    dlg.show()
+    app.processEvents()
     out["换邮箱：desc 带打码邮箱"] = dlg.desc.text() == "现在是 1***@qq.com。换成新邮箱以后，用新邮箱收验证码登录。"
     out["换邮箱：没填不亮"] = not dlg.ok.isEnabled()
     dlg.email.setText("new@qq.com")
@@ -500,12 +540,13 @@ def widget_checks():
     with patched(account, "email_code", lambda email, **kw: 60):
         dlg.email.textChanged.emit("new@qq.com")
         dlg._send()
+        wait_until(lambda: dlg.code_row.isVisible())
     out["换邮箱：发了验证码 → 露出验证码行"] = dlg.code_row.isVisible()
     dlg.code.setText("654321")
     out["换邮箱：验证码填好亮"] = dlg.ok.isEnabled()
-    pass
     with patched(account, "change_email", lambda email, code, **kw: dict(ME)):
         dlg._confirm()
+        wait_until(lambda: page10.note_text() == "邮箱已换成 1***@qq.com")
     out["换邮箱：确定 → note"] = page10.note_text() == "邮箱已换成 1***@qq.com"
     # ---------- 注销账户弹窗 ----------
     kill = page10.delete_dialog
@@ -515,6 +556,7 @@ def widget_checks():
     killed = []
     with patched(account, "delete_account", lambda: 2), patched(cloud_backup, "clear_last", lambda: None):
         kill._go()
+        wait_until(lambda: "账户已注销" in page10.note_text())
         killed.append(page10.note_text())
     out["注销账户：note 带几份备份"] = killed[0] == "账户已注销，云端的 2 份备份也删了。这台电脑上的战绩不受影响"
     # ---------- 头像弹窗 ----------
@@ -562,13 +604,158 @@ def widget_checks():
     return out
 
 
+def fix_contract_checks():
+    """④ A 类 Red-on-base 契约测试：云绑定启动轮询、解绑关窗、信号接线、头像同步、弹窗标志、删号重连与异步非阻塞。"""
+    import qt_cloud
+    import shiboken6
+
+    out = {}
+    main_tid = threading.get_ident()
+    png_b64 = make_png_b64()
+
+    # 1. _cloud_bind 后台拉码、解码 PNG 并启动轮询，retry 重新拉码
+    conn, page = signed_page("fix-cloud")
+    bind_tids = []
+
+    def fake_start_bind(_db=None):
+        bind_tids.append(threading.get_ident())
+        return {"ok": True, "image": png_b64, "code": f"C{len(bind_tids)}", "expires_in": 300}
+
+    with patched(qt_cloud, "start_bind", fake_start_bind):
+        box = page._cloud_bind()
+        ok_pix = wait_until(lambda: box.qr.pixmap() is not None and not box.qr.pixmap().isNull() and box._poll.isActive())
+        out["_cloud_bind 后台拉码并解码非空图"] = ok_pix and len(bind_tids) == 1 and bind_tids[0] != main_tid
+        out["_cloud_bind 启动轮询与倒计时"] = box._tick.isActive() and box._poll.isActive()
+        box.act("retry")
+        ok_retry = wait_until(lambda: len(bind_tids) == 2 and box._poll.isActive())
+        out["retry 重新后台拉码并重启轮询"] = ok_retry and bind_tids[1] != main_tid
+        box.close()
+        app.processEvents()
+
+    # 2. _cloud_unbind 后台执行并在成功后关闭弹窗
+    unbind_tids = []
+
+    def fake_unbind(_db=None):
+        unbind_tids.append(threading.get_ident())
+        return True
+
+    with patched(qt_cloud, "do_unbind", fake_unbind):
+        ubox = page._cloud_unbind()
+        ubox.ok_button.click()
+        closed = wait_until(lambda: (not shiboken6.isValid(ubox)) or ubox.isHidden())
+        out["_cloud_unbind 后台执行并关闭弹窗"] = closed and len(unbind_tids) == 1 and unbind_tids[0] != main_tid
+
+    # 3. DisplayRow.asked_rename 与 NameMoveRow.asked_move 经 AccountBlock 触发页面槽
+    conn_sig, page_sig = signed_page("fix-signals")
+    renamed = []
+    moved = []
+    with patched(panel_common, "set_account_display_name", lambda aid, val: renamed.append((aid, val))), \
+            patched(storage, "answer_name", lambda c, name, target_id=None, source_id=None: moved.append((name, target_id, source_id))):
+        block = page_sig.games.blocks()[0]
+        block.display_row().edit.setText("新展示名")
+        block.display_row()._save()
+        out["DisplayRow.asked_rename 触发页面 _rename"] = renamed == [(1, "新展示名")]
+        block2 = page_sig.games.blocks()[0]
+        mv = block2.moves()[0]
+        idx = mv.combo.findData("2")
+        mv.combo.setCurrentIndex(idx)
+        mv._picked()
+        out["NameMoveRow.asked_move 触发页面 _move"] = len(moved) == 1 and moved[0][0] == "Dogga" and moved[0][1] == 2
+
+    # 4. 修改头像后同步刷新 _data["me"]，且 AvatarDialog 三组选项非空并可点击发射 picked
+    conn_av, page_av = signed_page("fix-avatar")
+    av_dlg = page_av.avatar_dialog()
+    out["AvatarDialog 具备默认/传奇/段位选项"] = (
+        av_dlg.letter_btn is not None
+        and len(av_dlg.rank_buttons) == len(A.RANKS)
+        and len(av_dlg.legend_buttons) == len(panel_account.LEGENDS)
+    )
+    av_dlg.rank_buttons[0][1].click()
+    out["点击段位头像同步刷新 _data['me']"] = (
+        page_av._data["me"]["avatar"]["kind"] == "rank"
+        and page_av._data["me"]["avatar"]["value"] == A.RANKS[0][0]
+    )
+    av_dlg.letter_btn.click()
+    out["点击默认头像同步刷新 _data['me']"] = page_av._data["me"]["avatar"]["kind"] == "letter"
+    av_dlg.swatches[1][1].click()
+    out["点击颜色同步刷新 _data['me']"] = page_av._data["me"]["avatar"]["color"] == A.COLORS[1][0]
+    av_dlg.close()
+
+    # 5. 4 个自绘 QFrame 弹窗具备 Qt.WindowType.Dialog 标志
+    out["4 个自绘弹窗具备 Dialog 标志"] = all(
+        bool(dlg.windowFlags() & Qt.WindowType.Dialog)
+        for dlg in (page_av.restore_dialog, page_av.email_dialog, page_av.delete_dialog, av_dlg)
+    )
+
+    # 6. _delete_account() 在后台线程执行并补调 _reconnect_db()
+    conn_del, page_del = signed_page("fix-del-reconnect")
+    reconnected = []
+    del_tids = []
+    with patched(page_del, "_reconnect_db", lambda: reconnected.append(True)), \
+            patched(account, "delete_account", lambda: del_tids.append(threading.get_ident()) or 1), \
+            patched(cloud_backup, "clear_last", lambda: None):
+        page_del._delete_account()
+        ok_del = wait_until(lambda: len(reconnected) == 1)
+        out["_delete_account 后台执行并触发 _reconnect_db"] = ok_del and len(del_tids) == 1 and del_tids[0] != main_tid
+
+    # 7. 自定义数据库名下不再硬编码 storage.DB_PATH.name
+    custom_dir = _TMP / "custom-db"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    custom_conn = storage.connect(custom_dir / "evo_acct_42.db")
+    add_match(custom_conn, 1, "Dogga", 1, "2026-12-01 10:00:00")
+    add_match(custom_conn, 2, "寻血", 2, "2026-12-02 10:00:00")
+    with patched(panel_account, "me_view", lambda: dict(ME)):
+        custom_page = shown(A.build(custom_conn))
+    custom_page._set_default_view("all")
+    stored_views = app_settings.get(cloud_backup.DEFAULT_VIEW_KEY, {})
+    loaded_custom = A.load_view(custom_conn)
+    retired_dbs = []
+    with patched(storage, "backup_db", lambda *a, **k: None), \
+            patched(storage, "delete_account", lambda c, aid, pack_receipts=None: ([], {"matches": 1})), \
+            patched(panel_common, "set_account_display_name", lambda *a, **k: None), \
+            patched(panel_packs, "retire_pity_base", lambda db_name, aid, rows: retired_dbs.append(db_name)), \
+            patched(screenshots, "discard", lambda *a, **k: None), \
+            asks():
+        custom_page._confirm_delete_acct(1)
+    out["多库场景使用当前连接库名而非硬编码 DB_PATH.name"] = (
+        stored_views.get("evo_acct_42.db") == "all"
+        and loaded_custom["default_view"] == "all"
+        and retired_dbs == ["evo_acct_42.db"]
+    )
+
+    # 8. 页面关闭/销毁后在途异步 HTTP 回调静默丢弃不崩溃
+    conn_cls, page_cls = guest_page("fix-close-async")
+    started = threading.Event()
+    release = threading.Event()
+    send_tids = []
+
+    def slow_send(_email):
+        send_tids.append(threading.get_ident())
+        started.set()
+        release.wait(timeout=2.0)
+        return 60
+
+    with patched(account, "send_code", slow_send):
+        page_cls._send_code("12345678@qq.com")
+        got_started = started.wait(timeout=1.0)
+        page_cls.close()
+        page_cls.deleteLater()
+        app.processEvents()
+        release.set()
+        time.sleep(0.05)
+        app.processEvents()
+    out["账号 HTTP 在非主线程执行且销毁后回调安全丢弃"] = got_started and len(send_tids) == 1 and send_tids[0] != main_tid
+    return out
+
+
 def main():
-    """两组全过 → 退出码 0。
+    """四组全过 → 退出码 0。
 
     ⚠ 尾巴是 `sys.exit(0 if good == total else 1)`（铁律 4）：`tests/run_all.py` 的 `run_one()`
     是 `0 if ok else 1`，整数 0 是假 —— 回 0 会变成 ❌。
     """
-    groups = (("① 纯逻辑", logic_checks), ("② 组件", widget_checks), ("③ 微信小程序那一块", cloud_card_checks))
+    groups = (("① 纯逻辑", logic_checks), ("② 组件", widget_checks),
+              ("③ 微信小程序那一块", cloud_card_checks), ("④ 修复契约", fix_contract_checks))
     good = total = 0
     for name, func in groups:
         print(f"\n[{name}]")

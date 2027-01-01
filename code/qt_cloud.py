@@ -380,6 +380,28 @@ def start_bind(db_path=None):
                 "expires_in": 0}
 
 
+def decode_qr_pixmap(raw):
+    """解码二维码 Base64（支持可选 data:image/...;base64, 前缀）为 QPixmap。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.lower().startswith("data:") and "," in text:
+        text = text.split(",", 1)[1]
+    cleaned = "".join(text.split())
+    if not cleaned:
+        return None
+    try:
+        data = base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError, TypeError):
+        return None
+    if not data:
+        return None
+    pix = QPixmap()
+    if not pix.loadFromData(data) or pix.isNull():
+        return None
+    return pix
+
+
 def svg_pixmap(svg, size=232):
     """一整张 SVG → QPixmap（云端码池领空了以后 `qr.svg()` 画的那张二维码，37×37 那个 viewBox）。
 
@@ -415,9 +437,14 @@ __all__ = ["POLL_MS", "EXPIRE_SECONDS", "REUSE_LEFT", "MINI_NAME", "CARD_TITLE",
            "SYNC_BUSY", "OLD_SAVE_BUSY", "OLD_UPLOAD_BUSY", "UNBIND_BUSY",
            "unbind_texts", "check_result", "bind_result", "reusable", "bind_error_text", "live_view", "status_of",
            "mini_name", "sync_now", "answer_old", "do_unbind", "check_bind", "start_bind", "feed_check",
-           "svg_pixmap"]
+           "decode_qr_pixmap", "svg_pixmap"]
 
 # ---------- Qt 那一半 ----------
+import base64
+import binascii
+import threading
+
+import shiboken6
 from PySide6.QtCore import QByteArray, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
@@ -609,6 +636,8 @@ class BindDialog(_Themed, QDialog):
     模板里那两个定时器（每 2 秒问一次绑定好了没有、每秒拨倒计时）在这里是两个 `QTimer`：`poll` 和 `tick`。
     offscreen 测试里不 `start()`，直接喂 `feed_bind()` / `feed_check()`。"""
     DIALOG_WIDTH = 420  # 网页 `.dialog` 那一档的宽
+    asked_retry = Signal()
+    _poll_done = Signal(int, object)
 
     def __init__(self, parent=None, view=None, image=None, svg="", error="", db_path=None):
         QDialog.__init__(self, parent if isinstance(parent, QWidget) else None)
@@ -622,6 +651,10 @@ class BindDialog(_Themed, QDialog):
         self._step = STEP_QR
         self._kind = HOWTO_WXCODE[0]
         self._left = EXPIRE_SECONDS
+        self._polling = False
+        self._poll_gen = 0
+        self._closed = False
+        self._poll_done.connect(self._on_poll_done, Qt.ConnectionType.QueuedConnection)
         box = QVBoxLayout(self)
         box.setContentsMargins(16, 14, 16, 14)
         box.setSpacing(8)
@@ -741,21 +774,32 @@ class BindDialog(_Themed, QDialog):
     def set_step(self, name):
         """模板 150–157 行那个 `step(name, actions)`。"""
         self._step = name if name in STEPS else STEP_QR
+        is_qr = self._step == STEP_QR
         want = set(STEP_ACTIONS.get(self._step, []))
         for key, button in self.actions.items():
             button.setVisible(key in want)
-        self.qr_box.setVisible(self._step == STEP_QR)
+        self.qr_box.setVisible(is_qr)
+        # 仅在二维码步骤展示扫码指引与警告 切步后统一隐藏
+        for label in self.howto_lines_labels:
+            label.setVisible(is_qr and label.property("kind") == self._kind)
+        self.warn.setVisible(is_qr and bool(howto_warn(self._kind)))
         self.expired_text_label.setVisible(self._step == STEP_EXPIRED)
         self.old_text_label.setVisible(self._step == STEP_OLD)
         self.done_text_label.setVisible(self._step == STEP_DONE)
-        self.wait.setVisible(self._step == STEP_QR and self._left > 0)
+        self.wait.setVisible(is_qr and self._left > 0)
         if self._step == STEP_OLD:
             self.old_text_label.setText(old_text(self.old_count()))
         return self._step
 
     def act(self, key):
         if key == "retry":
-            return self.start()
+            self.stop()
+            self.set_step(STEP_QR)
+            self.feed_error("")
+            self.qr.setPixmap(QPixmap())
+            self.qr.setText(QR_WAIT_TEXT)
+            self.asked_retry.emit()
+            return self._step
         if key in ("old-no", "old-yes"):
             return self.answer_with_error(key == "old-yes")
         if key == "done":
@@ -812,24 +856,31 @@ class BindDialog(_Themed, QDialog):
         result = bind_result(got)
         self._kind = result["kind"]
         self.title.setText(result["title"])
+        is_qr = self._step == STEP_QR
         for label in self.howto_lines_labels:
-            label.setVisible(label.property("kind") == self._kind)
+            label.setVisible(is_qr and label.property("kind") == self._kind)
         warn = howto_warn(self._kind)
         self.warn.setText(warn)
-        self.warn.setVisible(bool(warn))
+        self.warn.setVisible(is_qr and bool(warn))
+        loaded_ok = False
         if result["image"]:
-            loaded = QPixmap()
-            loaded.loadFromData(result["image"].encode("utf-8"))  # 认不出来就是 isNull，别 fromhex 炸（第 37 条坑）
-            if not loaded.isNull():
+            loaded = decode_qr_pixmap(result["image"])
+            if loaded is not None:
                 self.set_image(loaded)
-        elif result["svg"]:
+                loaded_ok = True
+        if not loaded_ok and result["svg"]:
             # 码池领空了：Evo 自己画的那张（要在小程序里点「扫码绑定」扫）
             drawn = svg_pixmap(result["svg"])
             if drawn is not None:
                 self.set_image(drawn)
+                loaded_ok = True
         if result["error"]:
             self.set_step(STEP_QR)
             self.feed_error(result["error"])
+            self.actions["retry"].setVisible(True)
+        elif result["image"] and not loaded_ok:
+            self.set_step(STEP_QR)
+            self.feed_error("二维码加载失败，请点“重新获取”重试")
             self.actions["retry"].setVisible(True)
         return result
 
@@ -837,6 +888,9 @@ class BindDialog(_Themed, QDialog):
     #: 那份带 STEP_OLD 判断的同名方法罩着——转发那份删掉（模块级的 `feed_check()` 还在）
 
     def start(self):
+        self._closed = False
+        self._polling = False
+        self._poll_gen += 1
         self._left = EXPIRE_SECONDS
         self.set_step(STEP_QR)
         self.feed_error("")
@@ -847,13 +901,17 @@ class BindDialog(_Themed, QDialog):
     def stop(self):
         self._tick.stop()
         self._poll.stop()
+        self._polling = False
+        self._poll_gen += 1
         return False
 
     def closeEvent(self, event):
+        self._closed = True
         self.stop()
         return super().closeEvent(event)
 
     def reject(self):
+        self._closed = True
         self.stop()
         return super().reject()
 
@@ -866,24 +924,43 @@ class BindDialog(_Themed, QDialog):
         return self._left
 
     def _on_poll(self):
-        """每 2 秒问一次绑定好了没有（模板里那个 `poll`，网页是 `POST /cloud/check`）。
+        """每 2 秒在后台线程问一次绑定状态，经队列信号回主线程更新并防重入。"""
+        if self._closed or self._step != STEP_QR or self._left <= 0 or self._polling:
+            return self._left
+        self._polling = True
+        gen = self._poll_gen
+        db = self._db
 
-        ⚠ **第 108 轮**：这个定时器第 37 轮就建了、`start()` 也 start 了，
-        回调只有一句 `return self._left` —— 二维码举在那儿五分钟，绑没绑上都不问，
-        绑好了也不切到「补问那几局」那一屏。
+        def _worker():
+            try:
+                got = check_bind(db)
+            except Exception:  # noqa: BLE001
+                got = {"bound": False, "old_count": 0}
+            if not shiboken6.isValid(self) or self._closed:
+                return
+            try:
+                self._poll_done.emit(gen, got)
+            except RuntimeError:
+                return
 
-        同步问（网页也是同步）：`cloud_sync.check_bind()` 一次 HTTP，几十毫秒，
-        只在二维码还在那一屏问（`_step == STEP_QR and _left > 0`），过期那屏 `_on_tick` 自己停掉。"""
+        threading.Thread(target=_worker, daemon=True).start()
+        return self._left
+
+    def _on_poll_done(self, gen, got):
+        if not shiboken6.isValid(self) or self._closed:
+            return
+        if gen != self._poll_gen:
+            return
+        self._polling = False
         if self._step != STEP_QR or self._left <= 0:
-            return self._left
-        self._last = check_bind(self._db)
+            return
+        self._last = got if isinstance(got, dict) else {"bound": False, "old_count": 0}
         if not self._last.get("bound"):
-            return self._left
-        self.stop()  # 绑上了：两个定时器都停，倒计时那行不再走
+            return
+        self.stop()
         result = feed_check(self, self._last)
         if self._step == STEP_OLD:
             self.old_text_label.setText(old_text(result.get("old_count") or 0))
-        return self._step
 
     def feed_check(self, got):
         """单独喂一次 `/cloud/check` 的回包（`_on_poll` 和测试都用它）。"""
@@ -965,15 +1042,23 @@ class UnbindDialog(_Themed, QDialog):
 def open_bind(parent=None, view=None, image=None, svg="", error="", db_path=None):
     """「绑定微信」那个对话框。`svg` 是码池领空时 Evo 自己画的那张（没有 PNG 就画它）。"""
     dialog = BindDialog(parent, view, image, svg, error, db_path)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dialog.resize(340, 420)
     dialog.show()
-    if svg and not image:
+    if isinstance(image, QPixmap) and not image.isNull():
+        dialog.set_image(image)
+    elif isinstance(image, str):
+        decoded = decode_qr_pixmap(image)
+        if decoded is not None:
+            dialog.set_image(decoded)
+    elif svg and not image:
         dialog.set_image(svg_pixmap(str(svg)))
     return dialog
 
 
 def open_unbind(parent=None):
     dialog = UnbindDialog(parent)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dialog.resize(380, 220)
     dialog.show()
     return dialog
