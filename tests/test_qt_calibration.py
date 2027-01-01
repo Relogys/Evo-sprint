@@ -374,6 +374,7 @@ def page_checks():
     #: （网页那边 reset / 载入默认也问一句，`ui_calibration.js:227` 那一族）。
     #: 这里把 `QMessageBox.exec` 换成记话的、答「放弃修改并继续」
     #: （铁律 4：模态框不真弹 —— 不换的话这一组 1200 秒超时，第 153 轮量过）
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QMessageBox
 
     guarded = []
@@ -381,7 +382,10 @@ def page_checks():
 
     def fake_exec(box):
         guarded.append(box.windowTitle())
-        return QMessageBox.ButtonRole.DestructiveRole.value
+        target = next((b for b in box.buttons() if b.text() == C.GUARD_DISCARD), None)
+        if target is not None:
+            QTimer.singleShot(0, target.click)
+        return old_exec(box)
 
     QMessageBox.exec = fake_exec
     try:
@@ -408,7 +412,10 @@ def page_checks():
 
     def accept_exec(box):
         asked.append(box.windowTitle())
-        return QMessageBox.ButtonRole.AcceptRole.value
+        target = next((b for b in box.buttons() if b.text() == C.GUARD_SAVE), None)
+        if target is not None:
+            QTimer.singleShot(0, target.click)
+        return old_exec(box)
 
     QMessageBox.exec = accept_exec
     page.save_profile = fake_save
@@ -417,6 +424,8 @@ def page_checks():
     finally:
         QMessageBox.exec = real_exec2
         page.save_profile = real_save
+        page.activateWindow()
+        app.processEvents()
     out["guard 存了一次"] = len(saved) == 1 and asked == [C.GUARD_TITLE]
     out["存失败就中止"] = page.boxes()["placement"]["pixel_roi"][0] == 1501 and page._dirty
     out["测试全部按钮开着"] = page.inspector.test_all.isEnabled()
@@ -539,7 +548,9 @@ def toolbar_checks():
         out["选了配置导出开了"] = True
         out["选了配置删除开了"] = True
         out["载入那份有框"] = True
-    out["自动校准出得来"] = page._auto_calibrate() is not None
+    auto_ret = page._auto_calibrate()
+    _wait_worker(page)
+    out["自动校准出得来"] = auto_ret is not None
     out["刷新历史不炸"] = page._refresh_history() is not None
     return out
 
@@ -610,7 +621,8 @@ def worker_checks():
     out["payload 五样"] = all(key in payload for key in ("action", "image_path", "page_type", "language", "aspect"))
     out["payload 有 content_rect"] = "content_rect" in payload
     page._pick("placement")
-    reply = page.test_field()
+    ret = page.test_field()
+    reply = _wait_worker(page, ret)
     out["test_field ok"] = bool((reply or {}).get("ok"))
     result = (reply or {}).get("result") or {}
     out["名次读到 3"] = str(result.get("value")) == "3"
@@ -619,7 +631,8 @@ def worker_checks():
     out["置信度写了"] = page.inspector.reading["confidence"].text() not in ("", "—")
     out["耗时写了 ms"] = page.inspector.reading["time"].text().endswith("ms")
     out["状态行写了状态"] = "名次" in page.summary_text()
-    all_reply = page.test_all()
+    all_ret = page.test_all()
+    all_reply = _wait_worker(page, all_ret)
     out["test_all ok"] = bool((all_reply or {}).get("ok"))
     out["交叉校验有东西"] = page.inspector.problems.isVisible() or page.inspector.problems.text() != ""
     out["状态行写了 N / M"] = "/" in page.summary_text()
@@ -628,13 +641,15 @@ def worker_checks():
     _key = page._check_key()
     page.boxes()["placement"] = {**page.boxes()["placement"], "pixel_roi": (1416, 138, 195, 98)}
     out["框变了 key 变"] = page._check_key() != _key
-    auto = page._auto_calibrate()
+    auto_ret = page._auto_calibrate()
+    auto = _wait_worker(page, auto_ret)
     out["自动校准有回包"] = bool((auto or {}).get("ok"))
     out["诊断块写了"] = page.inspector.diag_mode.text() != ""
     out["交叉校验那一块给了"] = isinstance(page.inspector.cross_check, dict)
     out["框还在（认不出来就留着）"] = len(page.boxes()) > 0
     page.page_type.setCurrentIndex(0)  # summary
-    page.recalibrate_field()  # 这张假图没锚点 → 走「没给出新坐标」那一支
+    recal_ret = page.recalibrate_field()  # 这张假图没锚点 → 走「没给出新坐标」那一支
+    _wait_worker(page, recal_ret)
     out["重校准不炸"] = True
     out["_confirmed 空的"] = page._confirmed() == {}
     out["_worker_env 三样"] = set(page._worker_env()) == {"page_type", "language", "aspect"}
@@ -790,12 +805,277 @@ def evidence_and_signal_checks():
     return out
 
 
+def _wait_worker(page, ret=None, timeout=15.0):
+    """等待异步校准 worker 完成并返回回包，兼容同步返回值。"""
+    import time as _time
+
+    if isinstance(ret, dict):
+        return ret
+    deadline = _time.monotonic() + timeout
+    while getattr(page, "_busy", False) and _time.monotonic() < deadline:
+        app.processEvents()
+        _time.sleep(0.01)
+    app.processEvents()
+    return getattr(page, "_last_reply", ret)
+
+
+def guard_undo_async_temp_checks():
+    """Red-on-base 契约测试：未保存确认三按钮语义、跨框撤销重做、异步 QThread Worker、临时 PNG 清理与去重。"""
+    import ast
+    import threading
+    import time as _time
+    from PIL import Image
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    out = {}
+
+    # 1. 无重复 _auto_calibrate 定义
+    src = (pathlib.Path(__file__).resolve().parents[1] / "code" / "qt_calibration.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    cal_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CalibrationPage")
+    auto_defs = [n for n in cal_cls.body if isinstance(n, ast.FunctionDef) and n.name == "_auto_calibrate"]
+    out["CalibrationPage 无重复 _auto_calibrate 定义"] = len(auto_defs) == 1
+
+    # 2. _guard_unsaved 三个按钮的真实点击语义（Cancel / Discard / Save）
+    page = C.CalibrationPage(None, defer=False)
+    page.resize(1200, 800)
+    page.show()
+    app.processEvents()
+
+    def _run_guard(button_text=None, click_cancel=False, save_ok=True):
+        page._mark_dirty()
+        called_save = []
+        called_then = []
+        orig_save = page.save_profile
+        orig_exec = QMessageBox.exec
+
+        def _fake_save():
+            called_save.append(1)
+            return pathlib.Path("ok.json") if save_ok else None
+
+        def _click_exec(box):
+            if click_cancel:
+                btn = box.button(QMessageBox.StandardButton.Cancel)
+            else:
+                btn = next((b for b in box.buttons() if b.text() == button_text), None)
+            if btn is not None:
+                QTimer.singleShot(0, btn.click)
+            return orig_exec(box)
+
+        page.save_profile = _fake_save
+        QMessageBox.exec = _click_exec
+        try:
+            ret = page._guard_unsaved(lambda: called_then.append(1) or "DONE")
+        finally:
+            QMessageBox.exec = orig_exec
+            page.save_profile = orig_save
+        return len(called_save), len(called_then), ret
+
+    s_cnt, t_cnt, ret = _run_guard(button_text=C.GUARD_DISCARD)
+    out["_guard_unsaved 放弃修改不保存且继续"] = (s_cnt == 0 and t_cnt == 1 and ret == "DONE")
+    s_cnt, t_cnt, ret = _run_guard(button_text=C.GUARD_SAVE, save_ok=True)
+    out["_guard_unsaved 保存并继续先保存再继续"] = (s_cnt == 1 and t_cnt == 1 and ret == "DONE")
+    s_cnt, t_cnt, ret = _run_guard(button_text=C.GUARD_SAVE, save_ok=False)
+    out["_guard_unsaved 保存失败时中止操作"] = (s_cnt == 1 and t_cnt == 0 and ret is None)
+    s_cnt, t_cnt, ret = _run_guard(click_cancel=True)
+    out["_guard_unsaved 取消既不保存也不继续"] = (s_cnt == 0 and t_cnt == 0 and ret is None)
+
+    # 3. 跨框撤销 / 重做不串写且刷新两个按钮启用态
+    page.reload()
+    names = list(page.boxes())
+    box_a, box_b = names[0], names[1]
+    orig_a = C.box_rect(page.boxes()[box_a])
+    orig_b = C.box_rect(page.boxes()[box_b])
+    page.canvas.select(box_a)
+    page._pick(box_a)
+    page.inspector.spins["x"].setValue(orig_a[0] + 33)
+    moved_a = C.box_rect(page.boxes()[box_a])
+    # 切换到另一个框再点撤销
+    page.canvas.select(box_b)
+    page._pick(box_b)
+    page._undo_click()
+    out["跨框撤销仅回写原框 A"] = C.box_rect(page.boxes()[box_a]) == orig_a
+    out["跨框撤销不串写当前框 B"] = C.box_rect(page.boxes()[box_b]) == orig_b
+    out["撤销清空后 undo_btn 禁用且 redo_btn 启用"] = (not page.undo_btn.isEnabled()) and page.redo_btn.isEnabled()
+    page.canvas.select(box_b)
+    page._pick(box_b)
+    page._redo_click()
+    out["跨框重做仅回写原框 A"] = C.box_rect(page.boxes()[box_a]) == moved_a
+    out["跨框重做不串写当前框 B"] = C.box_rect(page.boxes()[box_b]) == orig_b
+    out["重做清空后 redo_btn 禁用且 undo_btn 启用"] = (not page.redo_btn.isEnabled()) and page.undo_btn.isEnabled()
+
+    # 4. 异步 QThread Worker 不阻塞主线程 + 防重入 + 异常/超时恢复 + 关闭窗口后迟到回调安全忽略
+    shot = _TMP / "async_worker_shot.png"
+    Image.new("RGB", (1920, 1080), (20, 22, 26)).save(shot, "PNG")
+    page.set_image(shot)
+    page.canvas.select(box_a)
+    page._pick(box_a)
+
+    gate = threading.Event()
+    started = threading.Event()
+    worker_threads = []
+    orig_runner = C.run_worker
+
+    def _blocking_runner(payload, timeout=90):
+        worker_threads.append(threading.current_thread())
+        started.set()
+        gate.wait(timeout=3.0)
+        return {"ok": True, "result": {"value": "7", "raw": "7", "score": 0.99, "ms": 12.0, "status": "ok"}}
+
+    C.run_worker = _blocking_runner
+    try:
+        t0 = _time.monotonic()
+        handle = page.test_field()
+        elapsed = _time.monotonic() - t0
+        started.wait(timeout=2.0)
+        reenter = page._auto_calibrate()
+        busy_disabled = (not page.auto_btn.isEnabled()) and (not page.inspector.test_field.isEnabled())
+        gate.set()
+        _wait_worker(page, handle)
+    finally:
+        gate.set()
+        C.run_worker = orig_runner
+
+    out["异步 Worker 在后台线程执行不阻塞主线程"] = (
+        elapsed < 0.25 and bool(worker_threads) and worker_threads[0] is not threading.main_thread()
+    )
+    out["进行中禁用按钮并阻止重入"] = busy_disabled and reenter is None and len(worker_threads) == 1
+    out["异步完成后回写检查器并恢复按钮"] = (
+        page.inspector.reading["value"].text() == "7"
+        and page.auto_btn.isEnabled()
+        and page.inspector.test_field.isEnabled()
+    )
+
+    # 4b. 异常时恢复按钮并给中文提示
+    def _error_runner(payload, timeout=90):
+        raise RuntimeError("模拟识别异常")
+
+    C.run_worker = _error_runner
+    try:
+        h_err = page.test_field()
+        _wait_worker(page, h_err)
+    finally:
+        C.run_worker = orig_runner
+    out["异常后恢复按钮并展示错误提示"] = (
+        page.auto_btn.isEnabled()
+        and page.inspector.test_field.isEnabled()
+        and "模拟识别异常" in page.summary_text()
+    )
+
+    # 4b2. 超时时恢复按钮、给出中文超时提示并丢弃迟到回包
+    to_gate = threading.Event()
+    to_finished = threading.Event()
+
+    def _slow_runner(payload, timeout=90):
+        to_gate.wait(timeout=3.0)
+        try:
+            return {"ok": True, "result": {"value": "88", "raw": "88", "score": 0.9, "ms": 5.0, "status": "ok"}}
+        finally:
+            to_finished.set()
+
+    C.run_worker = _slow_runner
+    try:
+        payload_to = page._payload("test_field", field_name=box_a, pixel_roi=C.box_rect(page.boxes()[box_a]))
+        page._start_worker(payload_to, 0.05, "正在试读当前框…",
+                           lambda r, target=box_a: page._apply_test_field(target, r))
+        _wait_worker(page, timeout=2.0)
+        timeout_restored = (
+            page.auto_btn.isEnabled()
+            and page.inspector.test_field.isEnabled()
+            and "超时" in page.summary_text()
+        )
+        to_gate.set()
+        to_finished.wait(timeout=2.0)
+        for _ in range(10):
+            app.processEvents()
+            _time.sleep(0.01)
+        late_ignored = page.inspector.reading["value"].text() != "88"
+    finally:
+        to_gate.set()
+        C.run_worker = orig_runner
+    out["超时后恢复按钮给中文提示并忽略迟到回包"] = timeout_restored and late_ignored
+
+    # 4c. 关闭窗口后迟到回调安全忽略不抛 RuntimeError
+    page_close = C.CalibrationPage(None, defer=False)
+    page_close.set_image(shot)
+    page_close.canvas.select(box_a)
+    page_close._pick(box_a)
+    late_gate = threading.Event()
+    late_started = threading.Event()
+    late_finished = threading.Event()
+
+    def _late_runner(payload, timeout=90):
+        late_started.set()
+        late_gate.wait(timeout=3.0)
+        try:
+            return {"ok": True, "result": {"value": "9", "raw": "9", "score": 0.9, "ms": 5.0, "status": "ok"}}
+        finally:
+            late_finished.set()
+
+    C.run_worker = _late_runner
+    late_crash = False
+    try:
+        page_close.test_field()
+        late_started.wait(timeout=2.0)
+        page_close.close()
+        late_gate.set()
+        late_finished.wait(timeout=2.0)
+        for _ in range(10):
+            app.processEvents()
+            _time.sleep(0.01)
+    except RuntimeError:
+        late_crash = True
+    finally:
+        late_gate.set()
+        C.run_worker = orig_runner
+    out["关闭窗口后迟到回调安全忽略"] = (not late_crash) and (page_close.inspector.reading["value"].text() != "9")
+
+    # 5. 临时 PNG 清理（save_image / set_image / closeEvent，含 FileNotFoundError 容错）
+    created_temps = []
+    orig_temp_copy = C._temp_copy
+    orig_get_save = QFileDialog.getSaveFileName
+
+    def _spy_temp_copy(pix):
+        p = orig_temp_copy(pix)
+        created_temps.append(p)
+        return p
+
+    out_png = _TMP / "annotated_out.png"
+    C._temp_copy = _spy_temp_copy
+    QFileDialog.getSaveFileName = lambda *args, **kwargs: (str(out_png), "PNG (*.png)")
+    try:
+        saved_png = page.save_image()
+    finally:
+        C._temp_copy = orig_temp_copy
+        QFileDialog.getSaveFileName = orig_get_save
+    out["save_image 落盘后清理临时 PNG"] = (
+        saved_png == out_png and out_png.is_file() and bool(created_temps) and not created_temps[0].exists()
+    )
+
+    # 模拟残留临时文件 + 外部提前删除文件在 set_image 和 closeEvent 中安全清理
+    tmp_a = _TMP / "manual_tmp_a.png"
+    tmp_b = _TMP / "manual_tmp_b.png"
+    tmp_missing = _TMP / "already_deleted.png"
+    tmp_a.write_bytes(b"png")
+    tmp_b.write_bytes(b"png")
+    if hasattr(page, "_temp_files"):
+        page._temp_files.extend([tmp_a, tmp_missing])
+    page.set_image(shot)
+    if hasattr(page, "_temp_files"):
+        page._temp_files.extend([tmp_b, tmp_missing])
+    page.close()
+    out["替换截图与关闭窗口安全清理临时 PNG"] = (not tmp_a.exists()) and (not tmp_b.exists())
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("copy_checks", copy_checks),
           ("collect_checks", collect_checks),
           ("canvas_checks", canvas_checks), ("canvas_event_checks", canvas_event_checks), ("page_checks", page_checks),
           ("toolbar_checks", toolbar_checks), ("worker_checks", worker_checks),
           ("save147_checks", save147_checks), ("paste_checks", paste_checks),
-          ("evidence_and_signal_checks", evidence_and_signal_checks))
+          ("evidence_and_signal_checks", evidence_and_signal_checks),
+          ("guard_undo_async_temp_checks", guard_undo_async_temp_checks))
 def main():
     good = 0
     total = 0

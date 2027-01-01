@@ -299,7 +299,12 @@ __all__ = ["PAGE_TYPES", "PAGE_LABEL", "STATUS_PAGES", "MAX_IMAGE_BYTES", "WORKS
            "box_label"]
 
 # ---------- Qt 那一半 ----------
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QThread, QTimer, Signal
+try:
+    from shiboken6 import isValid as _qt_valid
+except ImportError:  # pragma: no cover
+    def _qt_valid(_obj):
+        return True
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
@@ -973,6 +978,16 @@ class CalibrationPage(_Themed, QWidget):
         self._boxes = {}
         self._undo = []
         self._redo = []
+        self._temp_files = []
+        self._closed = False
+        self._busy = False
+        self._worker_gen = 0
+        self._worker_callback = None
+        self._last_reply = None
+        self._saved_btn_states = ()
+        self._worker_timer = QTimer(self)
+        self._worker_timer.setSingleShot(True)
+        self._worker_timer.timeout.connect(self._on_worker_timeout)
         #: ⚠ 第 153 轮：画布上的框改过没存（徽标 + 守卫用，见 `_mark_dirty` / `_guard_unsaved`）
         self._dirty = False
         box = QVBoxLayout(self)
@@ -1510,24 +1525,6 @@ class CalibrationPage(_Themed, QWidget):
         self._say(f"已删除「{profile_id}」。")
         return True
 
-    def _auto_calibrate(self):
-        """「自动校准」（`/auto-calibrate` 那一档）：拿画布上那张图跑一遍自动认框。"""
-        if self.canvas._pixmap is None:
-            self._say("先上传一张截图")
-            return None
-        size = self.canvas.image_size()
-        boxes = boxes_for(self.page_type.currentData(), size, self.language.currentData(),
-                          aspect_of(self.aspect.currentData()))
-        if not boxes:
-            self._say("这一页没有官方默认框")
-            return None
-        self._boxes = {name: dict(entry) for name, entry in boxes.items()}
-        self.canvas.set_boxes(self._boxes)
-        self.inspector.set_fields(self._data.get("fields") or [], self._boxes)
-        self._pick(self.canvas.selected())
-        self._say(f"自动认了 {len(self._boxes)} 个框。")
-        return len(self._boxes)
-
     # ---------- 第 114 轮（下半）：试读 / 自动校准 / 重校准 ----------
     def _worker_env(self):
         """`_environment()` 那一层：页面类型 + 语言 + 比例 + 黑边。"""
@@ -1551,6 +1548,63 @@ class CalibrationPage(_Themed, QWidget):
         payload.update(extra)
         return payload
 
+    def _worker_buttons(self):
+        return (self.auto_btn, self.inspector.test_field, self.inspector.test_all, self.inspector.recalibrate)
+
+    def _set_worker_busy(self, busy):
+        self._busy = bool(busy)
+        if self._busy:
+            self._saved_btn_states = [(btn, btn.isEnabled()) for btn in self._worker_buttons()]
+            for btn, _was in self._saved_btn_states:
+                btn.setEnabled(False)
+            return
+        saved = dict(self._saved_btn_states)
+        self._saved_btn_states = ()
+        self.auto_btn.setEnabled(self.canvas.has_image())
+        self.inspector.test_field.setEnabled(self.canvas.selected() in self._boxes)
+        self.inspector.test_all.setEnabled(bool(self._boxes))
+        self.inspector.recalibrate.setEnabled(bool(saved.get(self.inspector.recalibrate, False)))
+
+    def _start_worker(self, payload, timeout, busy_text, on_done):
+        if self._busy:
+            self._say("校准任务正在进行中，请稍候")
+            return None
+        self._worker_gen += 1
+        gen = self._worker_gen
+        self._worker_callback = on_done
+        self._last_reply = None
+        self._set_worker_busy(True)
+        self._say(busy_text)
+        # 此处有意为之 独立 QThread 不挂 self 为父对象 避免关闭窗口时线程未退出触发销毁崩溃
+        worker = _CalibrationWorker(gen, payload, timeout=timeout)
+        _ACTIVE_WORKERS.add(worker)
+        worker.done.connect(self._on_worker_done, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(lambda w=worker: _ACTIVE_WORKERS.discard(w))
+        worker.finished.connect(worker.deleteLater)
+        self._worker_timer.start(max(1, int(float(timeout) * 1000)))
+        worker.start()
+        return worker
+
+    def _on_worker_done(self, gen, reply):
+        if self._closed or gen != self._worker_gen or not _qt_valid(self):
+            return
+        self._worker_timer.stop()
+        callback = self._worker_callback
+        self._worker_callback = None
+        self._last_reply = reply
+        self._set_worker_busy(False)
+        if callback is not None:
+            callback(reply)
+
+    def _on_worker_timeout(self):
+        if self._closed or not self._busy or not _qt_valid(self):
+            return
+        self._worker_gen += 1
+        self._worker_callback = None
+        self._last_reply = {"ok": False, "error": "校准请求超时，请重试"}
+        self._set_worker_busy(False)
+        self._say("校准请求超时，请重试")
+
     def test_field(self):
         """「测试当前框」（`/test-field`）：选中那个框跑一次 OCR，识别值 / 原文 / 置信度 / 耗时写进检查器。"""
         name = self.canvas.selected()
@@ -1560,7 +1614,10 @@ class CalibrationPage(_Themed, QWidget):
         if payload is None:
             self._say("先上传一张截图")
             return None
-        reply = run_worker(payload, timeout=30)
+        return self._start_worker(payload, 30, "正在试读当前框…",
+                                  lambda reply, target=name: self._apply_test_field(target, reply))
+
+    def _apply_test_field(self, name, reply):
         if not reply.get("ok"):
             self._say(str(reply.get("error") or "试读没跑起来"))
             return reply
@@ -1579,7 +1636,9 @@ class CalibrationPage(_Themed, QWidget):
         if payload is None:
             self._say("先上传一张截图")
             return None
-        reply = run_worker(payload, timeout=90)
+        return self._start_worker(payload, 90, "正在试读全部字段…", self._apply_test_all)
+
+    def _apply_test_all(self, reply):
         if not reply.get("ok"):
             self._say(str(reply.get("error") or "试读没跑起来"))
             return reply
@@ -1610,7 +1669,10 @@ class CalibrationPage(_Themed, QWidget):
         if payload is None:
             self._say("先上传一张截图")
             return None
-        reply = run_worker(payload, timeout=60)
+        return self._start_worker(payload, 60, "正在重校准当前框…",
+                                  lambda reply, target=name: self._apply_recalibrate(target, reply))
+
+    def _apply_recalibrate(self, name, reply):
         if not reply.get("ok"):
             self._say(str(reply.get("error") or "重校准没跑起来"))
             return reply
@@ -1637,11 +1699,14 @@ class CalibrationPage(_Themed, QWidget):
         if payload is None:
             self._say("先上传一张截图")
             return None
-        reply = run_worker(payload, timeout=90)
+        page = self.page_type.currentData()
+        return self._start_worker(payload, 90, "正在自动校准…",
+                                  lambda reply, page_key=page: self._apply_auto_calibrate(page_key, reply))
+
+    def _apply_auto_calibrate(self, page, reply):
         if not reply.get("ok"):
             self._say(str(reply.get("error") or "自动校准没跑起来"))
             return reply
-        page = self.page_type.currentData()
         self.inspector.set_diagnosis(diagnosis_of(reply, PAGE_LABEL.get(page, "")))
         self.inspector.set_problems(problems_of(reply, key=self._check_key()))
         result = reply.get("result") or {}
@@ -1669,8 +1734,26 @@ class CalibrationPage(_Themed, QWidget):
             button.setEnabled(bool(on))
         for widget in getattr(self, "_zoom_buttons", ()) or ():
             widget.setEnabled(bool(on))
-        self.auto_btn.setEnabled(bool(on))
+        self.auto_btn.setEnabled(bool(on) and not self._busy)
         return bool(on)
+
+    def _cleanup_temp_files(self):
+        for temp_path in list(self._temp_files):
+            try:
+                Path(temp_path).unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        self._temp_files.clear()
+
+    def closeEvent(self, event):
+        self._closed = True
+        self._worker_gen += 1
+        self._worker_callback = None
+        self._worker_timer.stop()
+        self._cleanup_temp_files()
+        QWidget.closeEvent(self, event)
 
     # ---------- 数据 ----------
     def showEvent(self, event):
@@ -1690,6 +1773,8 @@ class CalibrationPage(_Themed, QWidget):
         self._boxes = dict(data.get("boxes") or {})
         self._undo = []
         self._redo = []
+        self.undo_btn.setEnabled(False)
+        self.redo_btn.setEnabled(False)
         self.canvas.set_boxes(self._boxes)
         self.inspector.set_fields(data.get("fields") or [], self._boxes)
         self.inspector.test_all.setEnabled(bool(self._boxes))
@@ -1749,23 +1834,18 @@ class CalibrationPage(_Themed, QWidget):
         box.setObjectName("evoCalGuard")
         box.setWindowTitle(GUARD_TITLE)
         box.setText(GUARD_TEXT)
-        box.setStandardButtons(QMessageBox.StandardButton.Cancel)
-        box.addButton(GUARD_DISCARD, QMessageBox.ButtonRole.DestructiveRole)
-        box.addButton(GUARD_SAVE, QMessageBox.ButtonRole.AcceptRole)
-        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
-        got = box.exec()
-        #: ⚠ `exec()` 回的是被点那颗的 role **整数值**；`ButtonRole` 那支 `int()` 转不动
-        #: （PySide6 的 scoped enum），用 `.value` 比
-        if got == QMessageBox.ButtonRole.AcceptRole.value:
-            #: ⚠ 第 155 轮（Relogys 第 14 轮复审备注①）：「保存并继续」原来跑完
-            #: `save_profile()` 就无条件落进 `then()`——保存**失败**（回 None：
-            #: `make_profile` 拒了或 `store.save` 炸了，脏标记没清）动作照跑，
-            #: 没存的修改被 `then()` 冲掉。网页 `ui_calibration.js:687` `guardUnsaved`
-            #: 同一规矩（`test_ui_calibration_panel.py:1145` 用例 2：保存失败中止切换、
-            #: 保留画布编辑并回滚下拉框）——没存成就中止，跟按了取消一样
+        cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+        discard_btn = box.addButton(GUARD_DISCARD, QMessageBox.ButtonRole.DestructiveRole)
+        save_btn = box.addButton(GUARD_SAVE, QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(cancel_btn)
+        box.exec()
+        # 此处有意为之 用 clickedButton 引用比对 避免自定义按钮 exec 序号与 ButtonRole 混淆
+        clicked = box.clickedButton()
+        if clicked == save_btn:
             if self.save_profile() is None:
                 return None
-        if got in (QMessageBox.ButtonRole.AcceptRole.value, QMessageBox.ButtonRole.DestructiveRole.value):
+            return then()
+        if clicked == discard_btn:
             return then()
         return None
 
@@ -1821,7 +1901,7 @@ class CalibrationPage(_Themed, QWidget):
         name = self.canvas.selected()
         if name not in self._boxes:
             return
-        self._push(self._boxes[name])
+        self._push(name, self._boxes[name])
         set_box_rect(self._boxes[name], **self.inspector.values())
         self.canvas.update()
         self._mark_dirty()  # ⚠ 第 153 轮
@@ -1830,41 +1910,50 @@ class CalibrationPage(_Themed, QWidget):
     def _moved(self, name, left, top, width, height):
         if name not in self._boxes:
             return
-        self._push(self._boxes[name])
+        self._push(name, self._boxes[name])
         set_box_rect(self._boxes[name], left, top, width, height)
         self.inspector.show_box(name, self._boxes[name], self._data.get("fields"))
         self._mark_dirty()  # ⚠ 第 153 轮
         self._say(f"{box_label(name, self._boxes)} 拖到 ({left}, {top})")
 
-    def _push(self, box):
+    def _push(self, name, box):
         """撤销栈（网页那边是 JS 的 undo/redo 两个数组）。"""
-        self._undo.append(dict(box))
+        self._undo.append((name, box_rect(box)))
         self._redo = []
         self.undo_btn.setEnabled(True)
         self.redo_btn.setEnabled(False)
 
     def _undo_click(self):
-        name = self.canvas.selected()
-        if not self._undo or name not in self._boxes:
-            return
-        self._redo.append(dict(self._boxes[name]))
-        self._boxes[name] = self._undo.pop()
-        self.canvas.set_boxes(self._boxes, name)
-        self._pick(name)
-        self.redo_btn.setEnabled(True)
+        while self._undo:
+            name, rect = self._undo.pop()
+            if name not in self._boxes:
+                continue
+            self._redo.append((name, box_rect(self._boxes[name])))
+            set_box_rect(self._boxes[name], *rect)
+            self.canvas.set_boxes(self._boxes, name)
+            self._pick(name)
+            self.undo_btn.setEnabled(bool(self._undo))
+            self.redo_btn.setEnabled(bool(self._redo))
+            return self._boxes[name]
         self.undo_btn.setEnabled(bool(self._undo))
-        return self._boxes[name]
+        self.redo_btn.setEnabled(bool(self._redo))
+        return None
 
     def _redo_click(self):
-        name = self.canvas.selected()
-        if not self._redo or name not in self._boxes:
-            return
-        self._undo.append(dict(self._boxes[name]))
-        self._boxes[name] = self._redo.pop()
-        self.canvas.set_boxes(self._boxes, name)
-        self._pick(name)
+        while self._redo:
+            name, rect = self._redo.pop()
+            if name not in self._boxes:
+                continue
+            self._undo.append((name, box_rect(self._boxes[name])))
+            set_box_rect(self._boxes[name], *rect)
+            self.canvas.set_boxes(self._boxes, name)
+            self._pick(name)
+            self.undo_btn.setEnabled(bool(self._undo))
+            self.redo_btn.setEnabled(bool(self._redo))
+            return self._boxes[name]
         self.undo_btn.setEnabled(bool(self._undo))
-        return self._boxes[name]
+        self.redo_btn.setEnabled(bool(self._redo))
+        return None
 
     # ---------- 那几颗按钮 ----------
     def pick_image(self):
@@ -1887,6 +1976,7 @@ class CalibrationPage(_Themed, QWidget):
         ⚠ 第 114 轮：原来只有 `load_image` 一条路、里面直接 `set_pixmap` ——
         画布工具条那一排（缩放五颗 / 绘制 / 平移 / 自动校准）和底栏那个尺寸
         没人去 enable / 刷新，图上了也还是灰的。"""
+        self._cleanup_temp_files()
         target = Path(str(path))
         if size is None:
             pixmap = QPixmap(str(target))
@@ -1984,12 +2074,17 @@ class CalibrationPage(_Themed, QWidget):
 
         target = Path(path)
         pix = self.canvas._pixmap
-        with Image.open(str(_temp_copy(pix))) as image:
-            draw = ImageDraw.Draw(image)
-            for name in self._boxes:
-                left, top, width, height = box_rect(self._boxes[name])
-                draw.rectangle((left, top, left + width, top + height), outline=(240, 72, 60), width=2)
-            image.save(target)
+        temp_path = _temp_copy(pix)
+        self._temp_files.append(temp_path)
+        try:
+            with Image.open(str(temp_path)) as image:
+                draw = ImageDraw.Draw(image)
+                for name in self._boxes:
+                    left, top, width, height = box_rect(self._boxes[name])
+                    draw.rectangle((left, top, left + width, top + height), outline=(240, 72, 60), width=2)
+                image.save(target)
+        finally:
+            self._cleanup_temp_files()
         self._say(f"标注图存到 {target.name}。")
         return target
 
@@ -2066,6 +2161,28 @@ class CalibrationPage(_Themed, QWidget):
 WORKER_ACTIONS = ("test_field", "test_all", "test_raw", "auto_calibrate", "recalibrate_field")
 #: 诊断那一枚徽章的三种 `mode`（JS `:429` 那个 `modes` 表）
 DIAGNOSIS_MODES = {"auto": ("自动校准", "good"), "assisted": ("待微调", "warn"), "failed": ("没认出来", "bad")}
+
+
+_ACTIVE_WORKERS = set()
+
+
+class _CalibrationWorker(QThread):
+    """独立线程执行校准试读请求 通过 Signal 回传主线程避免界面假死。"""
+
+    done = Signal(int, object)
+
+    def __init__(self, gen, payload, timeout=90, parent=None):
+        QThread.__init__(self, parent)
+        self._gen = gen
+        self._payload = dict(payload or {})
+        self._timeout = timeout
+
+    def run(self):
+        try:
+            reply = run_worker(self._payload, timeout=self._timeout)
+        except Exception as error:  # noqa: BLE001
+            reply = {"ok": False, "error": str(error) or "识别进程没跑起来"}
+        self.done.emit(self._gen, reply)
 
 
 def run_worker(payload, timeout=90):
