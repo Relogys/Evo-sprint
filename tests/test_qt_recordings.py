@@ -1604,6 +1604,100 @@ def view_checks(page, checks):
     app_settings.remove("rec_view")
 
 
+def recordings_bugfix_checks(conn, page, checks):
+    """验证 _claim_all 传参/文件解析/空提示、_sync_controls 收藏不反转、RangeDialog 无 processEvents 与 _thumbs LRU 上限。"""
+    import collections
+    import panel_recordings as PR
+    import recording_accounts
+    from PySide6.QtWidgets import QMessageBox
+
+    app = QApplication.instance()
+
+    # 1. _sync_controls 收藏分段不反转
+    orig_query = page._query
+    try:
+        page._query = page._query._replace({"favorites": True})
+        page._sync_controls()
+        checks["_sync_controls favorites=True 选中只看收藏"] = page.only.key() == "1"
+        page._query = page._query._replace({"favorites": False})
+        page._sync_controls()
+        checks["_sync_controls favorites=False 选中全部"] = page.only.key() == ""
+    finally:
+        page._query = orig_query
+        page._sync_controls()
+
+    # 2. RangeDialog._preview 不调用 app.processEvents()
+    dlg = qt_recordings.RangeDialog(page._cards, conn=conn)
+    pe_calls = []
+    real_pe = app.processEvents
+    try:
+        app.processEvents = lambda *a, **k: (pe_calls.append(1), real_pe(*a, **k))[1]
+        dlg._preview()
+    finally:
+        app.processEvents = real_pe
+    checks["RangeDialog._preview 不调 processEvents"] = (
+        len(pe_calls) == 0 and dlg.check.text() == "重新算")
+    dlg.deleteLater()
+
+    # 3. RecordCardDelegate._thumbs 有 OrderedDict LRU 上限
+    delegate = page._delegate
+    delegate.clear_thumbs()
+    limit = getattr(qt_recordings, "THUMB_CACHE_MAX", 256)
+    for i in range(limit + 40):
+        delegate.thumb({"id": f"lru-card-{i}"})
+    checks["_thumbs 为 OrderedDict 且不超过上限"] = (
+        isinstance(delegate._thumbs, collections.OrderedDict)
+        and len(delegate._thumbs) <= limit
+        and "lru-card-0" not in delegate._thumbs
+        and f"lru-card-{limit + 39}" in delegate._thumbs)
+    delegate.clear_thumbs()
+
+    # 4. _claim_all 传入账号字典、真实 group_files 与 db_name 无匹配文件时明确空提示
+    import panel_common
+
+    accts = (panel_common.account_view(conn) or {}).get("accounts") or []
+    acct_id = accts[0]["id"] if accts else None
+    page.unowned_account.clear()
+    page._meta = dict(page._meta or {}, unowned_count=1)
+    page._cards = [{"group": "2026-12/unowned_one", "id": "2026-12/unowned_one"}]
+    page._apply_unowned(page._meta)
+    captured = []
+    notes = []
+    real_q = QMessageBox.question
+    real_claim = recording_accounts.claim_groups
+    real_note = page._note
+    real_reload = page.reload
+    try:
+        QMessageBox.question = lambda *a, **k: QMessageBox.StandardButton.Yes
+        page._note = lambda text: notes.append(str(text))
+        page.reload = lambda: page
+
+        def _fake_claim(group_ids, target_account, **kwargs):
+            captured.append((list(group_ids), target_account, dict(kwargs)))
+            return 1
+
+        recording_accounts.claim_groups = _fake_claim
+        moved = page._claim_all()
+        checks["_claim_all 传入账号字典与真实 group_files"] = (
+            moved == 1 and bool(captured)
+            and isinstance(captured[0][1], dict)
+            and captured[0][1].get("id") == acct_id
+            and captured[0][2].get("resolve_group_files") is PR.group_files
+            and str(captured[0][2].get("db_name") or "").endswith(".db"))
+
+        notes.clear()
+        recording_accounts.claim_groups = lambda *a, **k: 0
+        moved_empty = page._claim_all()
+        checks["_claim_all 无匹配文件给明确空提示"] = (
+            moved_empty == 0 and bool(notes) and ("没有" in notes[-1] or "未找到" in notes[-1]))
+    finally:
+        QMessageBox.question = real_q
+        recording_accounts.claim_groups = real_claim
+        page._note = real_note
+        page.reload = real_reload
+        page.reload()
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     checks = {}
@@ -1641,6 +1735,7 @@ def main():
     window_checks(checks)
     bulk_esc_checks(page, checks)
     view_checks(page, checks)
+    recordings_bugfix_checks(conn, page, checks)
 
     ok = report(checks)
     app.processEvents()

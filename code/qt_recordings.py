@@ -56,6 +56,7 @@ import json
 import logging
 import pathlib
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -64,7 +65,7 @@ from PySide6.QtCore import (QAbstractItemModel, QModelIndex, QObject, QRectF, QS
                             Signal)
 from PySide6.QtCore import QEvent
 from PySide6.QtGui import QColor, QFont, QPen, QImage, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox, QDateEdit, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QComboBox, QDateEdit, QDialog,
                                QFileDialog, QFrame, QHBoxLayout, QLabel, QListView, QMenu, QMessageBox, QPushButton,
                                QSizePolicy, QSpinBox, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
 from PySide6.QtCore import QDate
@@ -430,16 +431,22 @@ def claim_confirm(count):
 def account_choices(conn):
     """认领那一栏下拉里的账号（`:80-84` 那个 select）。拿不到就当空（那条横幅本来也不出）。"""
     out = []
+    rows = []
     try:
-        import game_accounts
+        import panel_common
 
-        rows = game_accounts.accounts(conn) or []
+        rows = (panel_common.account_view(conn) or {}).get("accounts") or []
     except Exception:  # noqa: BLE001
-        rows = []
+        try:
+            import game_accounts
+
+            rows = game_accounts.list_accounts(conn) or []
+        except Exception:  # noqa: BLE001
+            rows = []
     for one in rows:
         if isinstance(one, dict):
             key = one.get("id") or one.get("account_id") or one.get("db_name") or ""
-            name = one.get("name") or one.get("display_name") or one.get("db_name") or str(key)
+            name = one.get("display_name") or one.get("name") or one.get("db_name") or str(key)
         else:
             key = name = str(one)
         if key:
@@ -1123,9 +1130,6 @@ class RangeDialog(QDialog):
         #: 就过去，但**字**得是模板那两句（`:617` 算完换成结果那句）
         self.desc.setText(REC_RANGE_CALCING)
         self.check.setText(REC_RANGE_CALC)
-        app = QApplication.instance()
-        if app is not None:
-            app.processEvents()
         start, end = self._span()
         if start > end:
             #: `:624-626` 算不出来那一支（网页是 fetch 挂了；壳里能出现的只有日期反了）
@@ -1136,6 +1140,7 @@ class RangeDialog(QDialog):
             self.go.setText("删除")
             self.check.setText("查看会删掉什么")
             self.ids_label.setText("")
+            QTimer.singleShot(0, self, self.update)
             return
         plan = range_plan(self._cards, start, end)
         self.ids = plan["ids"]
@@ -1147,6 +1152,7 @@ class RangeDialog(QDialog):
         self.ids_label.setText("、".join(self.ids[:8]) + ("…" if len(self.ids) > 8 else "") if self.ids else "")
         self.go.setEnabled(bool(self.ids))
         self.go.setText("删除")
+        QTimer.singleShot(0, self, self.update)
 
     def _delete(self):
         start, end = self._span()
@@ -1160,6 +1166,7 @@ class RangeDialog(QDialog):
 #: 一次最多补几张缩略图（第 83 轮）：一张 480 宽的 jpg 零点几秒，12 张几秒；
 #: 补完还剩下的下一屏滚到再补（`ensure_thumbs` 每次 reload 都会再问一遍）。
 THUMB_BATCH = 12
+THUMB_CACHE_MAX = 256
 
 
 class _ThumbAsk(QObject):
@@ -1243,7 +1250,8 @@ class RecordCardDelegate(QStyledItemDelegate):
         QStyledItemDelegate.__init__(self, parent)
         self._model = model
         self._theme = qt_theme.DEFAULT_THEME
-        self._thumbs = {}  # 录像 id → QPixmap：同一张卡反复画不要每次都读磁盘
+        self._thumbs = OrderedDict()  # 录像 id → QPixmap：LRU 缓存避免反复读磁盘与无限增长
+        self._thumb_limit = THUMB_CACHE_MAX
         self._ask = None  # 正在补缩略图的那一批（_ThumbAsk）：一批跑完才问下一批
         self._stars = {}  # 行号 → 星星那一块：paint 时记下来，editorEvent 拿它判断点在不在星上
         self._checks = {}  # 行号 → 勾选框那一块（同上）
@@ -1290,17 +1298,25 @@ class RecordCardDelegate(QStyledItemDelegate):
     def set_theme(self, theme):
         self._theme = theme
 
+    def _put_thumb(self, key, shot):
+        self._thumbs[key] = shot
+        self._thumbs.move_to_end(key)
+        while len(self._thumbs) > self._thumb_limit:
+            self._thumbs.popitem(last=False)
+
     def thumb(self, card):
         """这一局的缩略图（网页 `/recordings/thumb` 那条路由读的就是 mp4 旁边那个 .jpg；
         没截成的壳里先不补——补要调 ffmpeg，第 14 轮再说）。"""
         key = str(card.get("id") or "")
-        if key not in self._thumbs:
-            shot = QPixmap()
-            jpg = panel_recordings.folder() / f"{key}.jpg"
-            if jpg.is_file():
-                shot.load(str(jpg))
-            self._thumbs[key] = shot
-        return self._thumbs[key]
+        if key in self._thumbs:
+            self._thumbs.move_to_end(key)
+            return self._thumbs[key]
+        shot = QPixmap()
+        jpg = panel_recordings.folder() / f"{key}.jpg"
+        if jpg.is_file():
+            shot.load(str(jpg))
+        self._put_thumb(key, shot)
+        return shot
 
     def clear_thumbs(self):
         self._thumbs.clear()
@@ -1351,7 +1367,7 @@ class RecordCardDelegate(QStyledItemDelegate):
         key, image = payload
         shot = QPixmap.fromImage(image)
         if not shot.isNull():
-            self._thumbs[key] = shot
+            self._put_thumb(key, shot)
         self.thumb_ed.emit(key)
 
     def editorEvent(self, event, model, option, index):
@@ -2346,7 +2362,8 @@ class RecordingsPage(_Themed, QWidget):
         only = bool(getattr(self._query, "unowned", False))
         self.unowned_toggle.setText(REC_UNOWNED_BACK if only else REC_UNOWNED_SHOW)
         if self.unowned_account.count() == 0:
-            self.unowned_account.addItems([name for _key, name in account_choices(self._conn)])
+            for key, name in account_choices(self._conn):
+                self.unowned_account.addItem(name, key)
         self.unowned_claim.setEnabled(self.unowned_account.count() > 0 and not only)
         self.unowned_bar.setVisible(True)
         return True
@@ -2359,8 +2376,9 @@ class RecordingsPage(_Themed, QWidget):
     def _claim_all(self):
         """`:85`「一键认领全部」：先问一句（`:77` 那个 onsubmit `confirm`），再按选中的账号认领。"""
         count = int(self._meta.get("unowned_count") or 0)
-        account = self.unowned_account.currentData() or self.unowned_account.currentText()
-        if not count or not account:
+        acct_key = self.unowned_account.currentData()
+        acct_text = self.unowned_account.currentText()
+        if not count or not (acct_key or acct_text):
             return 0
         answer = QMessageBox.question(self, REC_CLAIM_ALL, claim_confirm(count),
                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -2368,18 +2386,43 @@ class RecordingsPage(_Themed, QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return 0
         ids = [c.get("group") for c in unowned_cards(self._cards or []) if c.get("group")]
+        if not ids:
+            self._note("没有待认领的未归属录像。")
+            return 0
         try:
+            import panel_common
             import panel_recordings as _pr
             import recording_accounts
 
-            recording_accounts.claim_groups(ids, account, folder=_pr.folder(), db_name=str(self._conn),
-                                            resolve_group_files=lambda group: [], resolver=None)
-        except Exception as exc:  # noqa: BLE001  后端那一条要 Flask 的 g，壳里失败就说一句
+            view = panel_common.account_view(self._conn) or {}
+            accounts = view.get("accounts") or []
+            target = next(
+                (a for a in accounts
+                 if (acct_key is not None and str(a.get("id")) == str(acct_key))
+                 or (acct_text and (a.get("display_name") == acct_text or a.get("name") == acct_text))),
+                None,
+            )
+            if target is None:
+                self._note("请选择要认领到的游戏账号。")
+                return 0
+            cur_db_name = panel_common.db_path(self._conn).name
+            iso = _pr._is_isolated_db(self._conn)
+            moved = recording_accounts.claim_groups(
+                ids, target, folder=_pr.folder(), db_name=cur_db_name,
+                resolve_group_files=_pr.group_files,
+                resolver=recording_accounts.cached_resolver(self._conn, accounts, db_name=cur_db_name, isolated=iso),
+            )
+        except Exception as exc:  # noqa: BLE001
             self._note(f"没能认领：{exc}")
             return 0
+        if not moved:
+            self._note("没有待认领的未归属录像。")
+            return 0
+        _pr._invalidate_entries_cache()
         self.reload()
-        self._note(f"认领了 {len(ids)} 局到 {account}")
-        return len(ids)
+        label = target.get("display_name") or target.get("name") or acct_text
+        self._note(f"认领了 {moved} 局到 {label}")
+        return moved
 
     def _empty_text(self, meta):
         """空态那四种说法（`:164-179`）：收藏 / 筛过 / 没录过 / 录像关着（介绍块）。"""
@@ -2438,7 +2481,7 @@ class RecordingsPage(_Themed, QWidget):
         """把条件摆回控件上（FilterSeg 的 _paint 和下拉的 set_items 都会发信号，所以先按住）。"""
         for widget in self._picks.values():
             widget.combo.blockSignals(True)
-        self.only._paint("" if self._query.favorites else "1")
+        self.only._paint("1" if self._query.favorites else "")
         self.kinds._paint(self._query.type)
         for name, widget in self._picks.items():
             widget.set_items(self._choices(name), getattr(self._query, name) or None)
