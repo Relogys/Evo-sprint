@@ -23,6 +23,7 @@
 """
 
 import re
+import threading
 from decimal import Decimal, InvalidOperation
 
 # ---------- 常量（finance_data 那一套） ----------
@@ -273,14 +274,29 @@ def deficit_note(f):
 
 
 # ---------- 三、真取 ----------
-def finance_view(allowed=True, force=False):
-    """`finance_data.get()` + `view()` 一路走到底；取不了就回一份 `off` / `error` 的。"""
+def _fetch_finance_view(allowed=True, force=False):
+    """同步调用 `finance_data.get()` + `view()` 仅供后台线程使用。"""
     try:
         import finance_data
 
         return view(finance_data.get(allowed=allowed, force=force))
     except Exception as error:  # noqa: BLE001
         return {"state": "error", "off": False, "error": type(error).__name__, "ok": False}
+
+
+def finance_view(allowed=True, force=False, on_done=None):
+    """立即返回本地缓存态避免阻塞主线程 传入 on_done 时后台拉取并回调。"""
+    cached = _fetch_finance_view(allowed=False, force=False)
+    if on_done is not None:
+        def run():
+            got = _fetch_finance_view(allowed=allowed, force=force)
+            try:
+                on_done(got)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=run, daemon=True, name="evo-finance").start()
+    return cached
 
 
 def enabled():
@@ -361,7 +377,7 @@ class WaterCanvas(QWidget):
 
     def showEvent(self, event):
         QWidget.showEvent(self, event)
-        if not self._timer.isActive():
+        if self._hover_amp > 0.0 and not self._timer.isActive():
             self._timer.start()
 
     def hideEvent(self, event):
@@ -398,6 +414,8 @@ class WaterCanvas(QWidget):
         self._hover_amp *= 0.82
         if self._hover_amp < 0.05:
             self._hover_amp = 0.0
+            if self._timer.isActive():
+                self._timer.stop()
         self.update()
         return self._phase
 
@@ -420,6 +438,8 @@ class WaterCanvas(QWidget):
             speed = (dx * dx + dy * dy) ** 0.5
             self._hover_x = pos.x()
             self._hover_amp = max(self._hover_amp, min(speed * 0.4, 6.0))
+            if self._hover_amp > 0.0 and self.isVisible() and not self._timer.isActive():
+                self._timer.start()
             self.update()
         self._last_pos = pos
 
@@ -492,6 +512,7 @@ class FinanceCard(_Themed, QFrame):
 
     asked = Signal(bool)     # 点了「读取最新」/「重试」→ 该联网取一次（force）
     opened = Signal(object)  # 点开明细弹窗
+    _loaded = Signal(dict)
 
     def __init__(self, parent=None, data=None):
         QFrame.__init__(self, parent if isinstance(parent, QWidget) else None)
@@ -500,6 +521,9 @@ class FinanceCard(_Themed, QFrame):
         #: `<section class="card">`）。QSS 那条按 `[card="true"]` 找，property 在这一支挂
         self.setProperty("card", True)
         self._data = data
+        self._loading = False
+        self._dialog = None
+        self._loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
         box = QVBoxLayout(self)
         box.setContentsMargins(10, 8, 10, 8)
         box.setSpacing(5)
@@ -509,14 +533,14 @@ class FinanceCard(_Themed, QFrame):
         self.hint.setWordWrap(True)
         # ready 那个大按钮（模板 15–33 行）：水池画在字的后面
         self.water = WaterCanvas(self)
-        self.open = QPushButton("")
+        self.open = QPushButton("", self)
         self.open.setObjectName("evoFinanceOpen")
         # ⚠ 第 209 轮：禁用面——setEnabled(False) 后手型不收（web :disabled cursor:default）
         self.open.setProperty("_evo_hand_cursor", True)
         self.open.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open.setFlat(True)
         self.open.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.open.clicked.connect(self.opened.emit)
+        self.open.clicked.connect(self._open_detail)
         self.rows = {}
         for key, name, sign in (("in", IN_LABEL, IN_SIGN), ("out", OUT_LABEL, OUT_SIGN)):
             row = QGridLayout()
@@ -592,7 +616,6 @@ class FinanceCard(_Themed, QFrame):
         # 水池那块得自己摆：它是 `WaterCanvas(self)`，画在「查看明细」那颗按钮后面，
         # 原来既没进布局、也没有 `resizeEvent` → 180×34 摆在卡的左上角（第 61 类那一族，
         # 连 `lower()` 和 `WA_TransparentForMouseEvents` 都没给）。
-        self.water.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.set_data(data)
 
     def resizeEvent(self, event):
@@ -647,6 +670,50 @@ class FinanceCard(_Themed, QFrame):
             self.more.setText(more_text(self._data))
             self.water.set_water((self._data or {}).get("level", 0.0), (self._data or {}).get("deficit", False))
         return state
+
+    def _open_detail(self, _checked=False):
+        from shiboken6 import isValid
+
+        self.opened.emit(self._data)
+        if state_of(self._data) != "ready":
+            return None
+        if self._dialog is not None and isValid(self._dialog):
+            self._dialog.raise_()
+            self._dialog.activateWindow()
+            return self._dialog
+        dlg = open_finance(self, self._data)
+        self._dialog = dlg
+        dlg.destroyed.connect(lambda *_: setattr(self, "_dialog", None) if isValid(self) and self._dialog is dlg else None)
+        return dlg
+
+    def load_async(self, allowed=True, force=False):
+        from shiboken6 import isValid
+
+        if self._loading:
+            return None
+        self._loading = True
+        self.load.setEnabled(False)
+
+        def run():
+            delivered = False
+            got = _fetch_finance_view(allowed=allowed, force=force)
+            try:
+                if isValid(self):
+                    self._loaded.emit(got)
+                    delivered = True
+            except RuntimeError:
+                pass
+            finally:
+                if not delivered:
+                    self._loading = False
+
+        threading.Thread(target=run, daemon=True, name="evo-finance").start()
+        return None
+
+    def _on_loaded(self, got):
+        self._loading = False
+        self.load.setEnabled(True)
+        self.set_data(got)
 
     def reload(self):
         # force 只给 error 那态：ready 是刚读过、off 是缓存本来空，两个都不该绕过 FRESH（第 31 轮踩：写反了）
@@ -774,6 +841,7 @@ class FinanceDialog(_Themed, QDialog):
 def open_finance(parent, data):
     """点开明细（模板 15 行那个 `data-finance-open`）。"""
     dialog = FinanceDialog(parent, data)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
     dialog.resize(560, 420)
     if isinstance(parent, QWidget):
         dialog.show()
@@ -788,8 +856,11 @@ def finance_card(data=None):
 def attach_card(page, data=None):
     """塞进设置页右列（`qt_settings` 那个九栏之外的右列位置）。"""
     card = FinanceCard(page if isinstance(page, QWidget) else None, data)
+    card.asked.connect(lambda force: card.load_async(allowed=True, force=force))
     if isinstance(page, QWidget):
         page._finance = card
+    if enabled() and (data is None or state_of(data) == "off"):
+        card.load_async(allowed=True, force=False)
     return card
 
 

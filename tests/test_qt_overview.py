@@ -1122,6 +1122,16 @@ def share_view(review=3, disabled="今天还没有对局"):
     return {**view, "fetch": fetch, "got": got}
 
 
+def _wait_share(dialog, timeout=1.0):
+    _app = qt_overview.QApplication.instance()
+    deadline = time.monotonic() + timeout
+    while getattr(dialog, "_fetching", False) and time.monotonic() < deadline:
+        _app.processEvents()
+        time.sleep(0.005)
+    for _ in range(3):
+        _app.processEvents()
+
+
 def share_checks(page, out):
     """分享对话框（overview.html 的 .share-corner + _share.html 的 share_dialog）。"""
     from fake_game import _TEMP
@@ -1147,6 +1157,7 @@ def share_checks(page, out):
     dialog = qt_overview.ShareDialog(share, base="http://127.0.0.1:5000", fetch=view["fetch"],
                                      save_dialog=fake_save)
     dialog.set_theme(qt_theme.DEFAULT_THEME)
+    _wait_share(dialog)
     out["分享：两种卡片、默认停在第一个没禁用的（今天禁用 → 概况）"] = (
         dialog.tabs.count() == 2 and dialog.tabs.currentIndex() == 1
         and dialog.current_option()["kind"] == "overview")
@@ -1158,6 +1169,7 @@ def share_checks(page, out):
     out["分享：有 3 局待确认 → 那一行露出来"] = (
         dialog.review_row.isVisibleTo(dialog) and "3 局待确认" in dialog.review_row.text())
     dialog.name_box.setChecked(False)
+    _wait_share(dialog)
     out["分享：勾掉游戏名 → 重新取一次，网址是 name=0"] = (
         len(view["got"]) == 2 and view["got"][-1].endswith("range=30&name=0"))
     image = dialog.png_image()
@@ -1178,6 +1190,7 @@ def share_checks(page, out):
 
     broken = qt_overview.ShareDialog(share, base="x", fetch=boom)
     broken.set_theme(qt_theme.DEFAULT_THEME)
+    _wait_share(broken)
     out["分享：取不到卡片时预览空着、不崩"] = broken.preview._doc is None and broken.current_option() is not None
     broken.close()
 
@@ -1185,6 +1198,7 @@ def share_checks(page, out):
     quiet = qt_overview.ShareDialog({k: v for k, v in zero.items() if k not in ("fetch", "got")},
                                     base="", fetch=zero["fetch"])
     quiet.set_theme(qt_theme.DEFAULT_THEME)
+    _wait_share(quiet)
     out["分享：没有待确认的局 → 那一行收起"] = quiet.review_row.isVisibleTo(quiet) is False
     quiet.close()
     #: ⚠ 第 114 轮三条（`_share.html` 对完）：
@@ -1195,6 +1209,7 @@ def share_checks(page, out):
         {"label": "单局战绩", "url": "/share/match.svg", "w": 720, "h": 405, "file": "m.png"}]},
         base="", fetch=lambda url: SHARE_SVG)
     only.set_theme(qt_theme.DEFAULT_THEME)
+    _wait_share(only)
     out["分享：只有一种卡片 → 那一排藏起来（:24 hidden）"] = only.tabs.isVisibleTo(only) is False
     out["分享：两种 → 那一排露"] = dialog.tabs.isVisibleTo(dialog) is True
     only.show()
@@ -1967,6 +1982,108 @@ def rp_chart_zero_height_checks(out):
     return all_ok
 
 
+def async_and_state_regression_checks(page, out):
+    """ShareDialog 异步重试/禁 processEvents、RangePick 取消复位、_fetch_radar 销毁防护、SnowBackground 恢复、锁定态与 RP 颜色重置。"""
+    import threading
+    from unittest import mock
+    from PySide6.QtCore import QCoreApplication, QEvent
+    import game_detect
+    import global_stats
+
+    _app = QApplication.instance()
+
+    # 1. ShareDialog 后台线程拉取、失败复位 _loaded 可重试、_copy 不调 processEvents
+    main_tid = threading.get_ident()
+    attempts = []
+
+    def flaky_fetch(url):
+        attempts.append((url, threading.get_ident()))
+        if len(attempts) == 1:
+            raise OSError("timeout")
+        return SHARE_SVG
+
+    sd = qt_overview.ShareDialog({"player": None, "options": [
+        {"label": "概况", "url": "/share/overview.svg", "w": 720, "h": 405, "file": "o.png"}]},
+        base="http://127.0.0.1:5000", fetch=flaky_fetch)
+    _wait_share(sd)
+    out["ShareDialog 后台线程拉取且失败复位 _loaded"] = (
+        len(attempts) == 1 and attempts[0][1] != main_tid
+        and sd._loaded is False and sd.copy_btn.isEnabled() is True
+        and "失败" in sd.status.text())
+    sd.reload()
+    _wait_share(sd)
+    out["ShareDialog 失败后 reload 可重试成功"] = (
+        len(attempts) == 2 and sd.preview._doc is not None)
+    with mock.patch.object(qt_overview.QApplication, "processEvents", side_effect=AssertionError("called")) as pe:
+        sd._copy()
+        out["ShareDialog._copy 不调用 processEvents"] = pe.call_count == 0
+    sd.close()
+
+    # 2. RangePick 取消时复位按钮选中态
+    pick = qt_overview.RangePick()
+    pick.set_pick({"on": False, "from": "2026-11-01", "to": "2026-11-07", "min": "2026-11-01", "max": "2026-11-07"}, "season")
+    with mock.patch.object(qt_overview.RangePickDialog, "exec", return_value=qt_overview.QDialog.DialogCode.Rejected):
+        pick.click()
+    out["RangePick 取消后未选中态复位"] = pick.isChecked() is False
+    pick.set_pick({"on": True, "from": "2026-11-01", "to": "2026-11-07", "min": "2026-11-01", "max": "2026-11-07"}, "2026-11-01~2026-11-07")
+    with mock.patch.object(qt_overview.RangePickDialog, "exec", return_value=qt_overview.QDialog.DialogCode.Rejected):
+        pick.click()
+    out["RangePick 取消后已选中态保持"] = pick.isChecked() is True
+    pick.deleteLater()
+
+    # 3. RadarCard._fetch_radar 在控件销毁后发射不抛 RuntimeError
+    rc = qt_overview.RadarCard(size="small")
+    rc.deleteLater()
+    _app.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    real_gs_fetch = global_stats.fetch
+    global_stats.fetch = lambda: {"ok": True}
+    raised = None
+    try:
+        rc._fetch_radar()
+    except Exception as exc:  # noqa: BLE001
+        raised = exc
+    finally:
+        global_stats.fetch = real_gs_fetch
+    out["RadarCard._fetch_radar 销毁后不抛 RuntimeError"] = raised is None
+
+    # 4. SnowBackground 隐藏再显示恢复动画定时器
+    real_running = game_detect.game_running
+    game_detect.game_running = lambda: False
+    try:
+        snow = qt_overview.SnowBackground()
+        snow.show()
+        _app.processEvents()
+        first_active = snow._timer.isActive()
+        snow.hide()
+        _app.processEvents()
+        stopped_on_hide = not snow._timer.isActive()
+        snow.show()
+        _app.processEvents()
+        restarted_on_show = snow._timer.isActive()
+        snow.close()
+        snow.deleteLater()
+    finally:
+        game_detect.game_running = real_running
+    out["SnowBackground 隐藏再显示恢复动画定时器"] = first_active and stopped_on_hide and restarted_on_show
+
+    # 5. _radar_fetched 不覆盖锁定态
+    page.radar_card.set_card({"state": "locked"})
+    page._radar_fetched({"ok": True})
+    out["_radar_fetched 校验锁定态不覆盖"] = (page.radar_card._radar or {}).get("state") == "locked"
+
+    # 6. _refresh_today 无数据时重置 RP 颜色（不残留旧绿/红）
+    page._data["today"] = {"games": 1, "rp": {"text": "+120", "good": True}}
+    page._paint_mini_colors(page.colors())
+    old_style = page.mini["today_rp"][1].styleSheet()
+    page._refresh_today()
+    new_style = page.mini["today_rp"][1].styleSheet()
+    out["_refresh_today 无数据时重置 RP 颜色"] = (
+        page.mini["today_rp"][1].text() == "—"
+        and old_style != new_style
+        and page.colors()["muted"] in new_style)
+
+
 def main():
     QApplication.instance() or QApplication([])
     from fake_game import _TEMP
@@ -1994,6 +2111,7 @@ def main():
     predator_fetch_safety_checks(page, checks)
     maps_fetch_safety_checks(page, conn, checks)
     rp_chart_zero_height_checks(checks)
+    async_and_state_regression_checks(page, checks)
     empty_checks(checks, _TEMP)
     layout_checks(conn, checks, _TEMP)
     maps_rotate_checks(checks)

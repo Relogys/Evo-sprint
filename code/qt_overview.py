@@ -2037,8 +2037,17 @@ class RadarCard(_Themed, QFrame):
 
     def _fetch_radar(self):
         """下载全体玩家的汇总，好了发 fetched（总览页拿 summary 重画这一张卡）。"""
-        result = global_stats.fetch()
-        self.fetched.emit(result)
+        from shiboken6 import isValid
+
+        try:
+            result = global_stats.fetch()
+        except Exception as e:  # noqa: BLE001
+            result = {"ok": False, "error": str(e)}
+        try:
+            if isValid(self):
+                self.fetched.emit(result)
+        except RuntimeError:
+            pass
 
     def apply_theme(self):
         colors = self.colors()
@@ -2897,6 +2906,7 @@ class ShareDialog(_Themed, QDialog):
     顶着选项）。壳侧 accessibleName/文字全顶着，读屏念名字（aria-label 等价）。
     """
     DIALOG_WIDTH = 800  # 网页 `.dialog` 那一档的宽
+    _card_fetched = Signal(int, str, object, object)
 
     def __init__(self, share, base=None, fetch=None, save_dialog=None, parent=None):
         """`save_dialog` 换掉「另存为」那一步（测试里不用真弹 Windows 的对话框）。"""
@@ -2909,7 +2919,10 @@ class ShareDialog(_Themed, QDialog):
         self._save_dialog = save_dialog
         self._error = False
         self._picked = None  # 测试和「点复制 / 保存」共用：当前那一种卡片
-        self._loaded = None  # 上一次取的网址：换主题、setCurrentIndex 的信号都会绕回来一次
+        self._loaded = False  # 上一次取的网址 失败时复位 False 以支持重试
+        self._fetch_seq = 0
+        self._fetching = False
+        self._card_fetched.connect(self._on_card_fetched, Qt.ConnectionType.QueuedConnection)
 
         box = QVBoxLayout(self)
         box.setContentsMargins(24, 20, 24, 20)
@@ -3051,10 +3064,13 @@ class ShareDialog(_Themed, QDialog):
         return bool(self.name_box is None or self.name_box.isChecked())
 
     def reload(self):
-        """换一种卡片、或者改「显示游戏名」时重画预览（网页那边的 `preview()`）。"""
+        """换一种卡片、或者改「显示游戏名」时后台拉取并重画预览（网页那边的 `preview()`）。"""
+        from shiboken6 import isValid
+
         option = self.current_option()
         self._picked = option
         if option is None:
+            self._loaded = False
             self.preview.clear_card()
             return
         review = int(option.get("review") or 0)
@@ -3065,12 +3081,42 @@ class ShareDialog(_Themed, QDialog):
         if url == self._loaded:  # 同一个网址刚取过（setCurrentIndex 的信号 + 这里的 reload 会撞一次）
             return
         self._loaded = url
-        try:
-            svg = self._fetch(url)
-        except Exception:  # 面板还没起来、网址 404：框里空着，提示走状态行
-            self.preview.clear_card()
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+        self._fetching = True
+        self._set_busy(True)
+        self._say(SHARE_LOADING)
+        size = (option.get("w"), option.get("h"))
+        fetch = self._fetch
+
+        def run():
+            try:
+                svg = fetch(url)
+                err = None
+            except Exception as exc:  # noqa: BLE001
+                svg = None
+                err = exc
+            try:
+                if isValid(self):
+                    self._card_fetched.emit(seq, url, svg, (size, err))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=run, daemon=True, name="evo-share-card").start()
+
+    def _on_card_fetched(self, seq, url, svg, meta):
+        size, err = meta
+        if seq != self._fetch_seq:
             return
-        self.preview.set_card(svg, (option.get("w"), option.get("h")))
+        self._fetching = False
+        self._set_busy(False)
+        if err is not None or svg is None:
+            self._loaded = False
+            self.preview.clear_card()
+            self._say("卡片加载失败，请重试", True)
+            return
+        self._say("")
+        self.preview.set_card(svg, size)
 
     def _changed(self, _value=None):
         self.reload()
@@ -3101,7 +3147,6 @@ class ShareDialog(_Themed, QDialog):
             return
         self._set_busy(True)
         self._say(SHARE_LOADING)
-        QApplication.processEvents()
         clip = QApplication.clipboard()  # 没有剪贴板（测试里的极端情况）就当复制失败
         if clip is None:
             self._set_busy(False)
@@ -3353,6 +3398,8 @@ class RangePick(_Themed, QPushButton):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             first, last = dialog.dates()
             self.picked.emit(first, last)
+        else:
+            self.setChecked(self._on)
 
 
 
@@ -3496,6 +3543,8 @@ class SnowBackground(QWidget):
         QWidget.showEvent(self, event)
         self._place()
         self._check_game()
+        if self._snowing and not self._timer.isActive():
+            self._timer.start(83)
         self._check_timer.start(5000)
 
     def hideEvent(self, event):
@@ -4575,6 +4624,8 @@ class OverviewPage(_Themed, QWidget):
     def _radar_fetched(self, _result=None):
         """全体玩家的汇总下载好了：换掉六维图那一格（网页是拿 `radar_fragment` 那 2 行换整张卡片，
         所以 `fragment=True` —— 换过去的那一段才是 `RadarFragment`）。"""
+        if (self.radar_card._radar or {}).get("state") == "locked":
+            return
         self.radar_card.set_card((self._data or {}).get("radar"), fragment=True)
 
     def _refresh_today(self):
@@ -4588,6 +4639,9 @@ class OverviewPage(_Themed, QWidget):
         rows, _total = storage.query_matches(self._conn, names=names, account_id=account_id,
                                              between=(since, None), limit=-1)
         today = panel_overview.today_summary(rows, account)
+        if self._data is None:
+            self._data = {}
+        self._data["today"] = today
         self.mini["today_rp"][1].setText(str((today.get("rp") or {}).get("text") or "—"))
         self.mini["today_games"][1].setText(str(today.get("games", 0)))
         self._paint_mini_colors(self.colors())
