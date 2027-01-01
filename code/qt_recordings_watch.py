@@ -21,7 +21,8 @@ import base64
 import threading
 import weakref
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+import shiboken6
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
@@ -434,11 +435,16 @@ class EventList(_Themed, QScrollArea):
     def set_events(self, events=None, lead=None):
         if lead is not None:
             self._lead = dict(lead or {})
-        while self.box.count():
-            item = self.box.takeAt(0)
-            widget = item.widget()
+        # 保留 self.empty 在布局内 避免 setParent(None) 后弹出孤立顶层窗
+        for idx in range(self.box.count() - 1, -1, -1):
+            item = self.box.itemAt(idx)
+            widget = item.widget() if item is not None else None
+            if widget is self.empty:
+                continue
+            self.box.takeAt(idx)
             if widget is not None:
                 widget.setParent(None)
+                widget.deleteLater()
         self.rows = {}
         for one in (events or [])[:EVENT_ROWS]:
             if not isinstance(one, dict):
@@ -640,6 +646,7 @@ class RecWatchPage(_Themed, QWidget):
     #: `QTimer.singleShot(0, …)`——**从后台线程调它，定时器建在调用线程的事件循环上**，
     #: 而那个线程没有循环，永远不触发（测试红了才看见）。Signal 排队才是正路
     _wf_got = Signal(object)
+    _export_done = Signal(object)
 
     def __init__(self, parent=None, data=None, conn=None):
         QWidget.__init__(self, parent if isinstance(parent, QWidget) else None)
@@ -670,6 +677,10 @@ class RecWatchPage(_Themed, QWidget):
         self._wf_req = 0
         self._wf_cache = None        # 第 138 轮：抽回来的那份，剪辑轨的放大条也要（同一份）
         self._wf_got.connect(self._wf_deliver)
+        self._export_req = 0
+        self._exporting = False
+        self._export_btn_text = None
+        self._export_done.connect(self._on_export_done)
         self._start_waveform()
         #: 第 139 轮：I / O 那两个键（`_recordings_watch_edit_keys.html:2-8`）——app 级
         #: 过滤器，焦点在哪个控件上都接得到（守卫在 `_IoKeys` 里）
@@ -717,6 +728,9 @@ class RecWatchPage(_Themed, QWidget):
 
     def _stop_runtime(self):
         self._wf_req = getattr(self, "_wf_req", 0) + 1
+        self._export_req = getattr(self, "_export_req", 0) + 1
+        self._exporting = False
+        self._set_export_busy(False)
         player = getattr(self, "player", None)
         if player is not None:
             stop = getattr(player, "stop", None)
@@ -764,17 +778,29 @@ class RecWatchPage(_Themed, QWidget):
     def _show_folder(self):
         """`:134-139` 那颗：文件所在文件夹选中它（`qt_recordings._open_folder` 同一套）。"""
         import os
+        import subprocess
 
         path = self._data.get("video")
         if not path:
             return False
+        mp4_path = os.path.normpath(str(path))
+        parent_dir = os.path.dirname(mp4_path)
         try:
-            if os.name == "nt":
-                os.startfile(str(path))     # noqa: S606  Windows 上就是「打开所在位置」
+            if os.path.isfile(mp4_path):
+                if os.name == "nt":
+                    subprocess.Popen(["explorer", "/select,", mp4_path])  # noqa: S603,S607
+                else:
+                    subprocess.Popen(["xdg-open", parent_dir])  # noqa: S603,S607
+                self.folder_btn.setToolTip("")
                 return True
-            import subprocess
-
-            subprocess.Popen(["xdg-open", str(path)])     # noqa: S603
+            if not parent_dir or not os.path.isdir(parent_dir):
+                self.folder_btn.setToolTip("录像文件与所在目录均不存在")
+                return False
+            if os.name == "nt":
+                subprocess.Popen(["explorer", parent_dir])  # noqa: S603,S607
+            else:
+                subprocess.Popen(["xdg-open", parent_dir])  # noqa: S603,S607
+            self.folder_btn.setToolTip("录像文件不存在，已打开所在目录")
             return True
         except OSError:
             return False
@@ -993,6 +1019,10 @@ class RecWatchPage(_Themed, QWidget):
         #: ⚠ 第 148 轮：剪辑器也跟着换——网页导出完是 `location.href` 整页重灌，
         #: 壳里原来编辑器建一份用到老，上一支录像的段留在新一支的轨上
         cur_id = str(item.get("id") or "")
+        if cur_id and cur_id != prev_id:
+            self._export_req = getattr(self, "_export_req", 0) + 1
+            self._exporting = False
+            self._export_btn_text = None
         if self._data.get("edit") and (self.editor is None or (cur_id and cur_id != prev_id)):
             if self.editor is not None:
                 self.right.removeWidget(self.editor)
@@ -1002,19 +1032,44 @@ class RecWatchPage(_Themed, QWidget):
             self.apply_theme()
         return self
 
+    def _set_export_busy(self, busy):
+        editor = getattr(self, "editor", None)
+        if editor is None or not shiboken6.isValid(editor):
+            return
+        btn = (getattr(editor, "tools", None) or {}).get("export")
+        if btn is None or not shiboken6.isValid(btn):
+            return
+        if busy:
+            if self._export_btn_text is None and hasattr(btn, "text"):
+                self._export_btn_text = btn.text()
+            btn.setEnabled(False)
+            btn.setProperty("aria-busy", "true")
+            if hasattr(btn, "setText"):
+                import qt_clips as CL
+
+                btn.setText(CL.EDIT_EXPORT_BUSY)
+        else:
+            btn.setEnabled(True)
+            btn.setProperty("aria-busy", "false")
+            if self._export_btn_text is not None and hasattr(btn, "setText"):
+                btn.setText(self._export_btn_text)
+            self._export_btn_text = None
+
+    def _sync_export_busy(self):
+        # 此处有意为之 press_busy 同步返回后会恢复按钮 下一拍按导出态补锁防止重复点击
+        if getattr(self, "_exporting", False) and shiboken6.isValid(self):
+            self._set_export_busy(True)
+
     def _export_pieces(self, pieces_json):
         """导出那颗（网页 `_recordings_watch_edit_keys.html:77`：POST `/recordings/edit`
-        → `location.href` 跳新剪辑的播放页）。壳里没有 Flask：`highlights.save_edit`
-        是纯函数直接调，剪好就地 `set_data` 到新剪辑那一支。
-
-        ⚠ 第 150 轮：失败原来只回 `{"ok": False, "error": …}`——`asked_export` 是信号，
-        回给谁都没人接，**炸了静悄悄**（网页那边 catch 里 `fail(err.message)` 写在编辑器
-        错误行上）。现在失败就地写编辑器那一行。"""
+        → `location.href` 跳新剪辑的播放页）。后台线程执行 `highlights.save_edit`，
+        通过 Signal 回到主线程更新完成或失败提示。"""
         import json
 
-        import highlights
         import panel_recordings as PR
 
+        if getattr(self, "_exporting", False):
+            return {"ok": False, "busy": True}
         item = self._data.get("item") or {}
         rid = str(item.get("group") or item.get("id") or "")
         path = PR.resolve(rid) if rid else None
@@ -1024,16 +1079,51 @@ class RecWatchPage(_Themed, QWidget):
             pieces = json.loads(str(pieces_json or "null"))
         except ValueError:
             pieces = None
+        ffmpeg = PR._ffmpeg()
+        self._exporting = True
+        self._export_req = getattr(self, "_export_req", 0) + 1
+        req = self._export_req
+        if self.editor is not None and shiboken6.isValid(self.editor):
+            self.editor.fail("")
+        self._set_export_busy(True)
+        QTimer.singleShot(0, self, self._sync_export_busy)
+        threading.Thread(target=self._export_worker, args=(req, ffmpeg, path, pieces),
+                         daemon=True, name="evo-export").start()
+        return {"ok": True, "pending": True}
+
+    def _export_worker(self, req, ffmpeg, path, pieces):
+        import highlights
+
+        out = None
+        err = None
         try:
-            out = highlights.save_edit(PR._ffmpeg(), path, pieces, log=lambda line: None)
+            out = highlights.save_edit(ffmpeg, path, pieces, log=lambda line: None)
         except highlights.HighlightError as exc:
-            return self._export_fail(f"没剪成：{exc}")
-        PR._invalidate_entries_cache()
-        self._set_right(0)  # 回画面那一栏（网页整页重灌，天然在画面上）
+            err = f"没剪成：{exc}"
+        except Exception as exc:  # noqa: BLE001
+            err = f"没剪成：{exc}"
+        if not shiboken6.isValid(self) or req != getattr(self, "_export_req", 0):
+            return
+        try:
+            self._export_done.emit((req, out, err))
+        except RuntimeError:
+            pass
+
+    def _on_export_done(self, payload):
+        req, out, err = payload
+        if not shiboken6.isValid(self) or req != getattr(self, "_export_req", 0):
+            return
+        self._exporting = False
+        self._set_export_busy(False)
+        if err:
+            self._export_fail(err)
+            return
+        import panel_recordings as PR
         import qt_recordings_watch as W
 
+        PR._invalidate_entries_cache()
+        self._set_right(0)  # 回画面那一栏（网页整页重灌，天然在画面上）
         self.set_data(W.load_watch(f"{out.parent.name}/{out.stem}", self._conn))
-        return {"ok": True, "url": f"{out.parent.name}/{out.stem}"}
 
     def _export_fail(self, text):
         """网页导出 catch 里那句 `fail(err.message)`：写在编辑器错误行上
