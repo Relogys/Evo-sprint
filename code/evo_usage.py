@@ -41,7 +41,7 @@ OWN_PROCESSES = frozenset({
     "msedgewebview2.exe",
     #: Qt 壳的登录弹窗（斗鱼/B站扫码登录）拉起来的 QtWebEngine 子进程——不加这一条，
     #: 它对「Evo 占用」和优先级看门狗（qt_priority）都是隐身的
-    "QtWebEngineProcess.exe",
+    "qtwebengineprocess.exe",
     "ffmpeg.exe",
     OBS_NAME,
     "obs-ffmpeg-mux.exe",
@@ -82,7 +82,7 @@ def own_descendants(procs, root, exe_path=process_info.image_path, obs_cache=Non
     for p in procs.values():
         if p.pid != p.parent:
             children.setdefault(p.parent, []).append(p)
-    allowed = OWN_PROCESSES | {procs[root].name}
+    allowed = OWN_PROCESSES | {procs[root].name.lower()}
     embedded_exes = None
     found, todo = {root}, [procs[root]]
     while todo:
@@ -90,9 +90,10 @@ def own_descendants(procs, root, exe_path=process_info.image_path, obs_cache=Non
         for child in children.get(parent.pid, ()):
             if child.pid in found or child.created < parent.created:
                 continue
-            if child.name not in allowed:
+            child_name = child.name.lower()
+            if child_name not in allowed:
                 continue
-            if child.name == OBS_NAME:
+            if child_name == OBS_NAME:
                 cached = obs_cache.get(child.pid) if obs_cache is not None else None
                 if cached is not None and cached[0] == child.created:
                     if not cached[1]:

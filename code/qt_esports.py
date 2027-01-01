@@ -28,8 +28,6 @@ PySide6-WebEngine）、`_esports_recommend.html` 推荐主播弹窗、`follows` 
 """
 
 from datetime import datetime
-import queue
-import threading
 
 import esports_data
 import live_status
@@ -342,53 +340,31 @@ LIVE_ASK = True
 #: （`esports.html:297` 那个 `avatar()`）；壳里没 DOM，就下回来切成圆的存着。
 _AVATARS = {}
 _AVATAR_MAX = 240
-_AVATAR_LOCK = threading.Lock()
-_AVATAR_PENDING = set()
-_AVATAR_WAITERS = {}
-_AVATAR_SIZES = {}
-_AVATAR_QUEUE = queue.Queue()
-_AVATAR_WORKERS = []
-_AVATAR_WORKERS_MAX = 4
-_AVATAR_FETCHER = None
+_AVATAR_MAX_THREADS = 4
+_avatar_pool = None
+_avatar_bridge = None
+_avatar_pending = {}
+_avatar_callbacks = {}
+_avatar_sizes = {}
+_avatar_gen = 0
 
 
-def _download_avatar_bytes(url):
-    """后台线程只下载原始字节 绝不触碰 Qt 图形对象。"""
+def _fetch_avatar_bytes(url, timeout=6):
+    """在后台线程拉取头像原始字节，失败返回 None。"""
+    if not url:
+        return None
     try:
         import urllib.request
 
         request = urllib.request.Request(url, headers={"User-Agent": "Evo", "Referer": ""})
-        with urllib.request.urlopen(request, timeout=6) as resp:
-            return resp.read() or b""
-    except Exception:  # noqa: BLE001  连不上 403 或超时都视为无头像
-        return b""
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            return resp.read()
+    except Exception:  # noqa: BLE001  连不上、403、超时都算没头像
+        return None
 
 
-def _avatar_worker():
-    while True:
-        url, fetcher = _AVATAR_QUEUE.get()
-        try:
-            data = _download_avatar_bytes(url)
-            if fetcher is not None and shiboken6.isValid(fetcher):
-                try:
-                    fetcher.loaded.emit(url, data)
-                except RuntimeError:
-                    pass
-        finally:
-            _AVATAR_QUEUE.task_done()
-
-
-def _ensure_avatar_workers():
-    with _AVATAR_LOCK:
-        _AVATAR_WORKERS[:] = [t for t in _AVATAR_WORKERS if t.is_alive()]
-        while len(_AVATAR_WORKERS) < _AVATAR_WORKERS_MAX:
-            worker = threading.Thread(target=_avatar_worker, name="evo-avatar", daemon=True)
-            worker.start()
-            _AVATAR_WORKERS.append(worker)
-
-
-def _build_avatar_pixmap(data, size=36):
-    """在 GUI 主线程将原始字节解码并裁切为圆形 QPixmap。"""
+def _render_avatar(data, size=36):
+    """仅在主线程将原始图片字节裁成圆形 QPixmap，失败返回 None。"""
     if not data:
         return None
     raw = QPixmap()
@@ -408,44 +384,50 @@ def _build_avatar_pixmap(data, size=36):
     return picture
 
 
+def _cache_avatar(url, picture):
+    """写入有界头像缓存。"""
+    if len(_AVATARS) >= _AVATAR_MAX:
+        for key in list(_AVATARS)[: len(_AVATARS) - _AVATAR_MAX + 1]:
+            _AVATARS.pop(key, None)
+    _AVATARS[url] = picture
+    return picture
+
+
 def clear_avatar_cache():
-    """清空头像缓存并在销毁 QApplication 前释放主线程拉取器。"""
-    global _AVATAR_FETCHER
+    """清空主播头像缓存并作废未完成的异步回填，须在销毁 QApplication 前于 GUI 线程调用。"""
+    global _avatar_gen, _avatar_bridge
+    _avatar_gen += 1
     _AVATARS.clear()
-    _AVATAR_WAITERS.clear()
-    with _AVATAR_LOCK:
-        _AVATAR_PENDING.clear()
-        _AVATAR_SIZES.clear()
-    fetcher = _AVATAR_FETCHER
-    _AVATAR_FETCHER = None
-    if fetcher is not None and shiboken6.isValid(fetcher):
+    _avatar_pending.clear()
+    _avatar_callbacks.clear()
+    _avatar_sizes.clear()
+    if _avatar_pool is not None and shiboken6.isValid(_avatar_pool):
+        _avatar_pool.clear()
+    bridge = _avatar_bridge
+    _avatar_bridge = None
+    if bridge is not None and shiboken6.isValid(bridge):
         try:
-            fetcher.loaded.disconnect()
+            bridge.fetched.disconnect()
         except (RuntimeError, TypeError):
             pass
-        fetcher.deleteLater()
+        bridge.deleteLater()
 
 
 def avatar_pixmap(url, size=36, on_ready=None):
-    """命中缓存直接返回 未命中立即返回 None 并去重提交后台拉取。"""
+    """命中缓存直接返回，未命中立即返回 None 并去重提交后台线程池异步拉取。"""
     if not url:
         return None
     if url in _AVATARS:
         return _AVATARS[url]
     if on_ready is not None:
-        _AVATAR_WAITERS.setdefault(url, []).append(on_ready)
-    fetcher = _avatar_fetcher()
-    if fetcher is None:
+        _avatar_callbacks.setdefault(url, []).append(on_ready)
+    if QApplication.instance() is None:
         return None
-    enqueue = False
-    with _AVATAR_LOCK:
-        if url not in _AVATAR_PENDING:
-            _AVATAR_PENDING.add(url)
-            _AVATAR_SIZES[url] = size
-            enqueue = True
-    if enqueue:
-        _ensure_avatar_workers()
-        _AVATAR_QUEUE.put((url, fetcher))
+    pool, bridge = _ensure_avatar_loader()
+    if url not in _avatar_pending:
+        _avatar_pending[url] = []
+        _avatar_sizes[url] = size
+        pool.start(_AvatarTask(_avatar_gen, url, bridge))
     return None
 
 
@@ -485,49 +467,85 @@ __all__ = ['LIVE_ASK', 'live_statuses', 'avatar_pixmap', 'clear_avatar_cache',  
 
 # ---------- Qt 那一半 ----------
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap
 # ⚠ 第 116 轮 ruff 抓出来六个从来没用的（`time`、`QPen`、`QCheckBox`、`QFileDialog`、
 # `QLineEdit`、`QPlainTextEdit`）—— 全仓库没有一处 `qt_esports.QCheckBox` 那样从外面拿的，删
-from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QToolButton,
-                               QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy,
+                               QToolButton, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
 
-class _AvatarFetcher(QObject):
-    """主线程头像信号桥接器 负责在 GUI 线程构造 QPixmap 并通知等待卡片。"""
+class _AvatarBridge(QObject):
+    """将后台线程下载完成的头像字节安全切回主线程。"""
 
-    loaded = Signal(str, bytes)
+    fetched = Signal(int, str, object)
 
-    def __init__(self, parent=None):
-        QObject.__init__(self, parent)
-        self.loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
 
-    def _on_loaded(self, url, data):
-        if self is not _AVATAR_FETCHER:
-            return
-        with _AVATAR_LOCK:
-            _AVATAR_PENDING.discard(url)
-            size = _AVATAR_SIZES.pop(url, 36)
-        picture = _build_avatar_pixmap(data, size)
-        if len(_AVATARS) >= _AVATAR_MAX:
-            for key in list(_AVATARS)[: len(_AVATARS) - _AVATAR_MAX + 1]:
-                _AVATARS.pop(key, None)
-        _AVATARS[url] = picture
-        waiters = _AVATAR_WAITERS.pop(url, ())
-        for callback in waiters:
+class _AvatarTask(QRunnable):
+    """在限流线程池内拉取头像原始字节。"""
+
+    def __init__(self, gen, url, bridge):
+        QRunnable.__init__(self)
+        self.setAutoDelete(True)
+        self._gen = gen
+        self._url = url
+        self._bridge = bridge
+
+    def run(self):
+        data = _fetch_avatar_bytes(self._url)
+        # 退出清理后桥接对象可能已销毁 发送前检查有效性
+        if shiboken6.isValid(self._bridge):
             try:
-                callback(url, picture)
+                self._bridge.fetched.emit(self._gen, self._url, data)
             except RuntimeError:
                 pass
 
 
-def _avatar_fetcher():
-    global _AVATAR_FETCHER
-    if QApplication.instance() is None:
-        return None
-    if _AVATAR_FETCHER is None or not shiboken6.isValid(_AVATAR_FETCHER):
-        _AVATAR_FETCHER = _AvatarFetcher()
-    return _AVATAR_FETCHER
+def _ensure_avatar_loader():
+    global _avatar_pool, _avatar_bridge
+    if _avatar_pool is None or not shiboken6.isValid(_avatar_pool):
+        _avatar_pool = QThreadPool()
+        _avatar_pool.setMaxThreadCount(_AVATAR_MAX_THREADS)
+    if _avatar_bridge is None or not shiboken6.isValid(_avatar_bridge):
+        _avatar_bridge = _AvatarBridge()
+        _avatar_bridge.fetched.connect(_on_avatar_fetched, Qt.ConnectionType.QueuedConnection)
+    return _avatar_pool, _avatar_bridge
+
+
+def _on_avatar_fetched(gen, url, data):
+    if gen != _avatar_gen or QApplication.instance() is None:
+        return
+    waiters = _avatar_pending.pop(url, [])
+    callbacks = _avatar_callbacks.pop(url, [])
+    size = _avatar_sizes.pop(url, 36)
+    picture = _cache_avatar(url, _render_avatar(data, size=size))
+    for card in waiters:
+        if (card is not None and shiboken6.isValid(card)
+                and getattr(card, "_avatar_url", "") == url
+                and getattr(card, "live", False)):
+            card._apply_avatar_pixmap(picture)
+    for callback in callbacks:
+        try:
+            callback(url, picture)
+        except RuntimeError:
+            pass
+
+
+def _request_avatar(card, url, size=36):
+    if not url:
+        return
+    if url in _AVATARS:
+        card._apply_avatar_pixmap(_AVATARS[url])
+        return
+    pool, bridge = _ensure_avatar_loader()
+    waiters = _avatar_pending.get(url)
+    if waiters is not None:
+        if card not in waiters:
+            waiters.append(card)
+        return
+    _avatar_pending[url] = [card]
+    _avatar_sizes[url] = size
+    pool.start(_AvatarTask(_avatar_gen, url, bridge))
 
 import app_settings  # 第 132 轮：多视角名册存哪（PICK_KEY，网页那边是 localStorage）
 import qt_recommend  # `:87` 那颗「推荐主播」+ 那个弹窗（第 118 轮才有消费者）
@@ -886,21 +904,25 @@ class StreamerCard(_Themed, QFrame):
         #: `member_of` 算出来的 `url`）和 `data-watch`（Evo 自己那个看直播页的地址）
         self._room = ""
         self._watch = ""
+        self.live = False
         self._avatar_url = ""
+        self._avatar_initial = "·"
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.streamer_id:
-            event.accept()
-            return
+            self.clicked.emit(self.streamer_id)
         QFrame.mousePressEvent(self, event)
 
-    def mouseReleaseEvent(self, event):
-        if (event.button() == Qt.MouseButton.LeftButton and self.streamer_id
-                and self.rect().contains(event.position().toPoint())):
-            self.clicked.emit(self.streamer_id)
-            event.accept()
+    def showEvent(self, event):
+        QFrame.showEvent(self, event)
+        if self.live and self._avatar_url:
+            _request_avatar(self, self._avatar_url)
+
+    def _apply_avatar_pixmap(self, picture):
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.avatar):
             return
-        QFrame.mouseReleaseEvent(self, event)
+        self.avatar.setPixmap(picture if picture is not None else QPixmap())
+        self.avatar.setText(self._avatar_initial if picture is None else "")
 
     # ---------- 省略号（模板 `.es-ell`） ----------
     def resizeEvent(self, event):
@@ -951,7 +973,8 @@ class StreamerCard(_Themed, QFrame):
 
     def set_member(self, member_data):
         self.streamer_id = member_data.get("id", "")
-        self.avatar.setText((member_data.get("initial") or "·"))
+        self._avatar_initial = (member_data.get("initial") or "·")
+        self.avatar.setText(self._avatar_initial)
         self._name = member_data.get("name", "")
         self._team = f"（{member_data['team']}）" if member_data.get("team") else ""
         self.name.set_full(self._name)
@@ -1009,31 +1032,23 @@ class StreamerCard(_Themed, QFrame):
         text, is_live, _embedded = state_text(info)
         self.state.setText(text)
         self.live = bool(is_live)
-        initial = self.name.text()[:1]
+        initial = self.name.text()[:1] or self._avatar_initial
         src = safe_image((info or {}).get("avatar")) if is_live else ""
         self._avatar_url = src
-        picture = avatar_pixmap(src, on_ready=self._on_avatar_ready) if src else None
-        self._apply_avatar(picture, initial)
+        self._avatar_initial = initial
+        if src and src in _AVATARS:
+            self._apply_avatar_pixmap(_AVATARS[src])
+        else:
+            self._apply_avatar_pixmap(None)
+            # 仅在卡片可见时排队下载 隐藏卡片留到 showEvent 懒加载
+            if src and self.isVisible():
+                _request_avatar(self, src)
         self.avatar.setProperty("off", not is_live)
         style = self.avatar.style()
         if style is not None:
             style.unpolish(self.avatar)
             style.polish(self.avatar)
         return self
-
-    def _apply_avatar(self, picture, initial=None):
-        if not shiboken6.isValid(self) or not shiboken6.isValid(self.avatar):
-            return
-        text = self.name.text()[:1] if initial is None else initial
-        self.avatar.setPixmap(picture if picture is not None else QPixmap())
-        self.avatar.setText(text if picture is None else "")
-
-    def _on_avatar_ready(self, url, picture):
-        if not shiboken6.isValid(self) or not shiboken6.isValid(self.avatar):
-            return
-        if not self.live or self._avatar_url != url:
-            return
-        self._apply_avatar(picture)
 
     def set_followed(self, followed):
         self.followed = bool(followed)
@@ -1230,9 +1245,9 @@ class FollowSection(_Themed, QFrame):
         for index, item in enumerate(mine):
             card = StreamerCard(self, star=False)
             card.set_member(item)
-            card.clicked.connect(self.opened.emit)
             card.set_followed(True)   # 模板那边这几张是从主播堆挪上来的，本来就带着 followed
             card.set_state(statuses.get(item.get("id")))
+            card.clicked.connect(self._open_event)
             self.grid.addWidget(card, index // 3, index % 3)
             self.cards[item["id"]] = card
         # 不直播的小标签
@@ -1733,16 +1748,17 @@ class EsportsPage(_Themed, QWidget):
         if not self._loaded:
             self._loaded = True
             self.reload()
-            return
-        timer = getattr(self, "_live_timer", None)
-        if getattr(self, "_live_pending", False):
-            if timer is not None and shiboken6.isValid(timer):
-                if not timer.isActive():
-                    timer.start()
-            else:
-                self._ask_live()
-        elif LIVE_ASK and (timer is None or not shiboken6.isValid(timer) or not timer.isActive()):
-            self._ask_live()
+        elif getattr(self, "_live_pending", False):
+            timer = getattr(self, "_live_timer", None)
+            if timer is None or not shiboken6.isValid(timer):
+                timer = QTimer(self)
+                timer.setInterval(400)
+                timer.timeout.connect(self._live_tick)
+                self._live_timer = timer
+            if getattr(self, "_live_box", None) is not None:
+                self._live_tick()
+            elif not timer.isActive():
+                timer.start()
 
     def _stop_timers(self):
         for attr in ("_live_timer", "_pick_hint_t", "_msg_timer"):
@@ -2017,15 +2033,14 @@ class EsportsPage(_Themed, QWidget):
         return len(self._picked)
 
     def _press_refresh(self):
-        """`:385` 那颗：先把 `es-st-count` 写回「正在看谁在播…」，再问一遍（`ask(true)`）。"""
-        self._asking = True
-        self.st_refresh.setEnabled(False)
+        """`:385` 那颗：先把 `es-st-count` 写回「正在看谁在播…」，再问一遍（`ask(true)`）。
+
+        网页是 `fetch` + `disabled` 两下；壳里走 `_ask_live()` 触发后台拉取并在完成后恢复按钮。"""
         self.st_count.setText(ASKING)
         self.st_count.setAccessibleDescription(ASKING)
-        started = self._ask_live()
-        if not started:
-            self._asking = False
-            self.st_refresh.setEnabled(True)
+        asked = self._ask_live()
+        self._asking = bool(asked)
+        self.st_refresh.setEnabled(not self._asking)
         return self
 
     def _toggle_more(self, on):
@@ -2163,8 +2178,11 @@ class EsportsPage(_Themed, QWidget):
 
         if follows.notify() is not None:
             return None
+        old = getattr(self, "_follow_dialog", None)
+        if old is not None and shiboken6.isValid(old):
+            old.close()
         dialog = FollowNotifyDialog(self, name)
-        dialog.asked_notify.connect(lambda on, d=dialog: self._follow_notify(on, d))
+        dialog.asked_notify.connect(lambda on, dlg=dialog: self._follow_notify(on, dlg))
         self._follow_dialog = dialog
         dialog.show()   # ⚠ `show()` 不是 `exec()`（铁律 5：不卡住逐颗按那一轮）
         return dialog
@@ -2262,14 +2280,16 @@ class EsportsPage(_Themed, QWidget):
 
     def set_statuses(self, found):
         """`/esports/live` 那份（`{主播 id: {state, title, …}}`）。"""
+        self._asking = False
         self._statuses = found or {}
         for item_id, card in self.streamer_cards.items():
             card.set_state(self._statuses.get(item_id))
         follow = dict(self._data.get("follow") or {})
-        wanted_ids = set(follow.get("ids") or [])
+        wanted = set(follow.get("ids") or [])
         follow["grid"] = [item for item in (self._data.get("streamers") or [])
-                          if item["id"] in wanted_ids and item["id"] in self._statuses
+                          if item["id"] in wanted and item["id"] in self._statuses
                           and state_text(self._statuses[item["id"]])[1]]
+        self._data["follow"] = follow
         self.follow.set_follow(follow, self._statuses)
         self._place_streamers()   # 谁在播一变，两堆的内容就变（模板 `show()` 那一支）
         summary = live_summary(self._statuses, len(self._data.get("streamers") or []))

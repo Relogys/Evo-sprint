@@ -856,7 +856,9 @@ class EsportsWatchPage(_Themed, QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 10, 14, 12)
         root.setSpacing(8)
-        root.addLayout(self._head(noun))
+        self._head_bar = QWidget(self)
+        self._head_bar.setLayout(self._head(noun))
+        root.addWidget(self._head_bar)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -919,7 +921,8 @@ class EsportsWatchPage(_Themed, QWidget):
         self.wall_full.setProperty("_evo_hand_cursor", True)
         self.wall_full.setCursor(Qt.CursorShape.PointingHandCursor)
         self.wall_full.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.wall_full.clicked.connect(self.toggle_wall_full)
+        # 丢弃 clicked 的 checked 布尔参数 避免覆盖 on=None
+        self.wall_full.clicked.connect(lambda _checked=False: self.toggle_wall_full())
         self.wall_full.setVisible(False)
         links.addWidget(self.wall_full, 0)
         stage_box.addLayout(links)
@@ -1089,15 +1092,45 @@ class EsportsWatchPage(_Themed, QWidget):
     def toggle_wall_full(self, on=None):
         """`:1686-1691`：整块多屏一起全屏（格子的摆法不变）。
 
-        网页是 `document.fullscreenElement` 那一档：已经在里面就 `exitFullscreen()`，
-        不在里面且 `multi()` 才 `requestFullscreen()`。壳里就 `StageBox` 自己那个
-        `showFullScreen()`（`:923` 那个 `toggle_full` 是**一格**的，别混）。
-        全屏时右边那一栏滑出来换人是宿主的事（`asked_wall_full` 发出去给窗口）。"""
-        want = self.stage.isFullScreen() if on is None else bool(on)
+        对所属顶层窗口 `self.window()` 切换全屏状态，并同步隐藏或恢复非视频墙外围区块；
+        退出全屏时恢复进入前的最大化或常规窗口状态。"""
+        win = self.window()
+        want = (not win.isFullScreen()) if on is None else bool(on)
         if want:
-            self.stage.showFullScreen()
+            if not getattr(self, "_wall_full", False):
+                self._wall_prev_maximized = bool(win.isMaximized())
+                self._wall_prev_ui = {
+                    "head": not self._head_bar.isHidden(),
+                    "side": not self.side.isHidden(),
+                    "apex": not self.apex.isHidden(),
+                    "hint": not self.hint.isHidden(),
+                    "links": {k: not btn.isHidden() for k, btn in self.links.items()},
+                }
+            self._wall_full = True
+            self._head_bar.setVisible(False)
+            self.side.setVisible(False)
+            self.apex.setVisible(False)
+            self.hint.setVisible(False)
+            for btn in self.links.values():
+                btn.setVisible(False)
+            win.showFullScreen()
         else:
-            self.stage.showNormal()
+            was_maximized = bool(getattr(self, "_wall_prev_maximized", False))
+            self._wall_prev_maximized = False
+            self._wall_full = False
+            prev = getattr(self, "_wall_prev_ui", None)
+            if prev is not None:
+                self._head_bar.setVisible(prev["head"])
+                self.side.setVisible(prev["side"])
+                self.apex.setVisible(prev["apex"])
+                self.hint.setVisible(prev["hint"])
+                for k, btn in self.links.items():
+                    btn.setVisible(prev["links"].get(k, False))
+                self._wall_prev_ui = None
+            if was_maximized:
+                win.showMaximized()
+            else:
+                win.showNormal()
         self.asked_wall_full.emit(want)
         return want
 
@@ -1200,6 +1233,7 @@ class EsportsWatchPage(_Themed, QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.setParent(None)
+                widget.deleteLater()
         self.suggest = None
         self.teams = {}
         teams = data.get("teams") or []
@@ -1459,7 +1493,7 @@ class EsportsWatchPage(_Themed, QWidget):
         # 换一位就重开一路（同一个 id 不重开）；这一格的上一路 `open_relay` 里自己停
         if getattr(player, "_watch_id", None) != str((one or {}).get("id") or ""):
             qt_watch_stream.play(player, one, slot=str(cell.index), on_event=self._stream_event)
-        player.apply_mute(self.stage.count() > 1, cell.index, self.stage.focus())
+        self.stage.sync_audio()
         return player
 
     def _stream_event(self, text):

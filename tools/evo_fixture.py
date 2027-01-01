@@ -344,6 +344,10 @@ def seed(root: Path, force: bool = False) -> list:
 
 
 def main(argv=None) -> bool:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="验收库造一遍 / 查一遍")
     parser.add_argument("--dir", default="", help="验收库目录（缺省 %TEMP%\\evo-audit）")
     parser.add_argument("--check", action="store_true", help="只查不造，有缺 exit 1")
