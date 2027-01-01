@@ -247,7 +247,24 @@ def open_login_checks():
     ck("真开着命中缓存", (again.get("ok"), again.get("raise"), again.get("why")), (True, True, ""))
     ck("还是那一个", L._OPEN.get("douyu") is alive_box, True)
     alive_box.close()
-    L.close_login("douyu")
+    # 关窗后立即重开（deleteLater 尚未执行），随后 processEvents() 触发旧弹窗 destroyed
+    # 不得误删新弹窗在 _OPEN 中的缓存
+    reopen = L.open_login(None, "douyu", "tok", cfg=cfg, saver=saver)
+    new_box = L._OPEN.get("douyu")
+    ck("关窗后立即重开建新弹窗", (reopen.get("ok"), reopen.get("raise"), new_box is not None and new_box is not alive_box),
+       (True, False, True))
+    app.processEvents()
+    ck("旧弹窗延迟销毁不误删新弹窗缓存", L._OPEN.get("douyu") is new_box, True)
+    ck("close_login 仍可命中新弹窗", L.close_login("douyu"), True)
+    app.processEvents()
+    ck("关闭新弹窗并处理事件后缓存清空", L._OPEN.get("douyu"), None)
+    # 正常关窗（不经 close_login）后，当前实例的 destroyed 仍应自动清理缓存
+    reopen2 = L.open_login(None, "douyu", "tok", cfg=cfg, saver=saver)
+    box3 = L._OPEN.get("douyu")
+    ck("再次打开成功", (reopen2.get("ok"), box3 is not None), (True, True))
+    box3.close()
+    app.processEvents()
+    ck("正常关窗后 destroyed 回调自动清理缓存", L._OPEN.get("douyu"), None)
     return report()
 
 

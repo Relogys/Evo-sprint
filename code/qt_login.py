@@ -513,10 +513,16 @@ def open_login(parent, platform, token, cfg=None, saver=None):
             already.activateWindow()
             return {"ok": True, "raise": True, "why": ""}
         _OPEN.pop(str(platform), None)
+    key = str(platform)
     box = LoginDialog(got, url, str(token), parent, saver=saver)
     box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-    _OPEN[str(platform)] = box
-    box.destroyed.connect(lambda *_a, key=str(platform): _OPEN.pop(key, None))
+    _OPEN[key] = box
+
+    def _drop_open(*_a, key=key, target=box):
+        if _OPEN.get(key) is target:
+            _OPEN.pop(key, None)
+
+    box.destroyed.connect(_drop_open)
     box.start()
     return {"ok": True, "raise": False, "why": ""}
 
