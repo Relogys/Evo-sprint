@@ -172,12 +172,118 @@ def test_ask_recommend_reuses_dialog_without_leaking_instances():
     page.close()
 
 
+def test_wall_full_button_toggles_window_fullscreen_and_restores_state():
+    _app()
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    win = QWidget()
+    layout = QVBoxLayout(win)
+    data = {
+        "event": {"name": "demo"},
+        "players": [
+            {"id": "p1", "name": "A", "platform": "douyu", "platform_name": "斗鱼", "url": "https://example.test/1"},
+        ],
+        "teams": [],
+        "by_id": {
+            "p1": {"id": "p1", "name": "A", "platform": "douyu", "platform_name": "斗鱼", "url": "https://example.test/1"},
+        },
+        "selected": "p1",
+        "layout": 2,
+        "grid": False,
+    }
+    page = EW.EsportsWatchPage(win, data=data, solo=True)
+    layout.addWidget(page)
+    win.show()
+    _app().processEvents()
+
+    page.set_screen(2, False)
+    page.set_apex(True)
+    _app().processEvents()
+
+    seen = []
+    page.asked_wall_full.connect(seen.append)
+
+    # 连续两次点击全屏按钮应在 True / False 间切换
+    page.wall_full.click()
+    _app().processEvents()
+    assert seen == [True], f"first click expected [True], got {seen}"
+    assert win.isFullScreen() is True
+    assert page.side.isHidden() is True
+    assert page.apex.isHidden() is True
+
+    page.wall_full.click()
+    _app().processEvents()
+    assert seen == [True, False], f"second click expected [True, False], got {seen}"
+    assert win.isFullScreen() is False
+    assert page.side.isHidden() is False
+    assert page.apex.isHidden() is False
+
+    # 从最大化窗口进入全屏后退出应恢复最大化
+    win.showMaximized()
+    _app().processEvents()
+    assert win.isMaximized() is True
+    page.wall_full.click()
+    _app().processEvents()
+    assert win.isFullScreen() is True
+    page.wall_full.click()
+    _app().processEvents()
+    assert win.isFullScreen() is False
+    assert win.isMaximized() is True
+
+    win.close()
+
+
+def test_fill_side_reload_destroys_old_widgets():
+    _app()
+    from PySide6.QtCore import QEvent
+    from shiboken6 import isValid
+
+    data1 = {
+        "event": {"name": "match1"},
+        "players": [
+            {"id": "p1", "name": "A", "platform": "douyu", "platform_name": "斗鱼"},
+        ],
+        "teams": [],
+    }
+    data2 = {
+        "event": {"name": "match2"},
+        "players": [
+            {"id": "p2", "name": "B", "platform": "bilibili", "platform_name": "B站"},
+        ],
+        "teams": [],
+    }
+    page = EW.EsportsWatchPage(data=data1, solo=True)
+    page.show()
+    _app().processEvents()
+
+    old_widgets = []
+    for idx in range(page.side_box.count()):
+        w = page.side_box.itemAt(idx).widget()
+        if w is not None:
+            old_widgets.append(w)
+    assert len(old_widgets) > 0
+
+    destroyed = []
+    for w in old_widgets:
+        w.destroyed.connect(lambda _obj=None, wid=id(w): destroyed.append(wid))
+
+    page.set_data(data2)
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    _app().processEvents()
+
+    assert len(destroyed) == len(old_widgets), f"expected all {len(old_widgets)} old side widgets destroyed, got {len(destroyed)}"
+    assert all(not isValid(w) for w in old_widgets)
+    page.close()
+
+
 def main():
     tests = [
         test_qr_login_ask_qr_and_poll_nonblocking_and_dedup,
         test_qr_login_close_discards_inflight_callbacks_without_error,
         test_qr_login_refresh_cancels_previous_inflight_qr,
         test_ask_recommend_reuses_dialog_without_leaking_instances,
+        test_wall_full_button_toggles_window_fullscreen_and_restores_state,
+        test_fill_side_reload_destroys_old_widgets,
     ]
     for fn in tests:
         fn()
