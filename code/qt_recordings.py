@@ -56,11 +56,12 @@ import json
 import logging
 import pathlib
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 import shiboken6
-from PySide6.QtCore import (QAbstractItemModel, QModelIndex, QObject, QRectF, QSize, Qt, QTimer,
+from PySide6.QtCore import (QAbstractItemModel, QModelIndex, QObject, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer,
                             Signal)
 from PySide6.QtCore import QEvent
 from PySide6.QtGui import QColor, QFont, QPen, QImage, QPixmap
@@ -433,13 +434,13 @@ def account_choices(conn):
     try:
         import game_accounts
 
-        rows = game_accounts.accounts(conn) or []
+        rows = game_accounts.list_accounts(conn) or []
     except Exception:  # noqa: BLE001
         rows = []
     for one in rows:
         if isinstance(one, dict):
             key = one.get("id") or one.get("account_id") or one.get("db_name") or ""
-            name = one.get("name") or one.get("display_name") or one.get("db_name") or str(key)
+            name = one.get("display_name") or one.get("name") or one.get("db_name") or str(key)
         else:
             key = name = str(one)
         if key:
@@ -998,6 +999,32 @@ class RecordingModel(QAbstractItemModel):
 _CARD_ROLE = int(Qt.ItemDataRole.UserRole) + 100
 
 
+class _RangePreviewTask(QRunnable):
+    """后台计算按日期清理预览 避免在对话框内调用 processEvents 重入事件循环"""
+
+    def __init__(self, gen, cards, start, end, cancel, deliver):
+        QRunnable.__init__(self)
+        self._gen = gen
+        self._cards = cards
+        self._start = start
+        self._end = end
+        self._cancel = cancel
+        self._deliver = deliver
+
+    def run(self):
+        if self._cancel.is_set():
+            return
+        plan = None
+        err = None
+        try:
+            plan = range_plan(self._cards, self._start, self._end)
+        except Exception as exc:  # noqa: BLE001
+            err = exc
+        if self._cancel.is_set():
+            return
+        self._deliver(self._gen, plan, err)
+
+
 class RangeDialog(QDialog):
     """「按日期清理…」（网页 #rec-range-dialog）：选一段日期，**先看看会删掉哪几局、占多大**，再决定删不删。
 
@@ -1013,6 +1040,7 @@ class RangeDialog(QDialog):
     """
 
     cleaned = Signal(str)  # 删完了，带上那一句话（页面拿去显示提示条 + 重扫）
+    _preview_done = Signal(int, object, object)
 
     def __init__(self, cards, start=None, end=None, parent=None, conn=None):
         QDialog.__init__(self, parent)
@@ -1022,6 +1050,13 @@ class RangeDialog(QDialog):
         self.setWindowTitle(REC_RANGE_TITLE)          # `:319` 那个 `<h2>`「按日期清理录像」
         self._cards = list(cards or [])
         self.ids = []
+        self._closed = False
+        self._preview_gen = 0
+        self._preview_cancel = None
+        # 此处有意为之 限制双并发线程池 避免快速改日期堆积无界后台线程
+        self._preview_pool = QThreadPool(self)
+        self._preview_pool.setMaxThreadCount(2)
+        self._preview_done.connect(self._on_preview_done, Qt.ConnectionType.QueuedConnection)
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 16)
         root.setSpacing(10)
@@ -1105,11 +1140,19 @@ class RangeDialog(QDialog):
         end = self.end.date().toPython()
         return start, end
 
+    def _cancel_preview(self):
+        self._preview_gen += 1
+        cancel = self._preview_cancel
+        if cancel is not None:
+            cancel.set()
+            self._preview_cancel = None
+
     def _date_picked(self, *_args):
         """改了日期：上一次预览的结果就不作数了（删的是预览那一版）。
 
         `:601-604` 那四行：清 id、删除键灰掉、说明放回 `:320` 那句 hint、
         「查看会删掉什么」那颗的字也放回去（算过一次以后它叫「重新算」）。"""
+        self._cancel_preview()
         self.ids = []
         self.go.setEnabled(False)
         self.go.setText("删除")
@@ -1119,15 +1162,11 @@ class RangeDialog(QDialog):
         self.ids_label.setText("")
 
     def _preview(self):
-        #: `:611-613`：按下去先禁用、说明换成「正在算…」。壳里是同步算的，所以那两句一闪
-        #: 就过去，但**字**得是模板那两句（`:617` 算完换成结果那句）
-        self.desc.setText(REC_RANGE_CALCING)
-        self.check.setText(REC_RANGE_CALC)
-        app = QApplication.instance()
-        if app is not None:
-            app.processEvents()
+        #: `:611-613`：按下去先切提示为「正在算…」，交由 QThreadPool 后台计算，
+        #: 避免在主线程调用 processEvents() 触发重入
         start, end = self._span()
         if start > end:
+            self._cancel_preview()
             #: `:624-626` 算不出来那一支（网页是 fetch 挂了；壳里能出现的只有日期反了）
             self.desc.setText(REC_RANGE_FAIL)
             self.plan.setText("日期不对：开始不能晚于结束。")
@@ -1137,7 +1176,38 @@ class RangeDialog(QDialog):
             self.check.setText("查看会删掉什么")
             self.ids_label.setText("")
             return
-        plan = range_plan(self._cards, start, end)
+        self._cancel_preview()
+        gen = self._preview_gen
+        cancel = threading.Event()
+        self._preview_cancel = cancel
+        self.desc.setText(REC_RANGE_CALCING)
+        self.check.setText(REC_RANGE_CALC)
+        self.go.setEnabled(False)
+        cards_snapshot = list(self._cards)
+
+        def _deliver(done_gen, plan, err):
+            if cancel.is_set() or not shiboken6.isValid(self):
+                return
+            try:
+                self._preview_done.emit(done_gen, plan, err)
+            except RuntimeError:
+                pass
+
+        task = _RangePreviewTask(gen, cards_snapshot, start, end, cancel, _deliver)
+        self._preview_pool.start(task)
+
+    def _on_preview_done(self, gen, plan, err):
+        if self._closed or gen != self._preview_gen or not shiboken6.isValid(self):
+            return
+        if err is not None or not isinstance(plan, dict):
+            self.desc.setText(REC_RANGE_FAIL)
+            self.plan.setText("")
+            self.ids = []
+            self.go.setEnabled(False)
+            self.go.setText("删除")
+            self.check.setText("查看会删掉什么")
+            self.ids_label.setText("")
+            return
         self.ids = plan["ids"]
         #: `:617-620`：说明写结果那句（网页 `data.text` 就是 `range_text`）、那颗换「重新算」、
         #: 有 id 才亮删除键
@@ -1153,6 +1223,16 @@ class RangeDialog(QDialog):
         out = delete_range(self.ids, self._cards, start, end, conn=self._conn)
         self.cleaned.emit(range_message(out))
 
+    def closeEvent(self, event):
+        self._closed = True
+        self._cancel_preview()
+        super().closeEvent(event)
+
+    def done(self, result):
+        self._closed = True
+        self._cancel_preview()
+        super().done(result)
+
     def accept(self):
         super().accept()
 
@@ -1160,6 +1240,7 @@ class RangeDialog(QDialog):
 #: 一次最多补几张缩略图（第 83 轮）：一张 480 宽的 jpg 零点几秒，12 张几秒；
 #: 补完还剩下的下一屏滚到再补（`ensure_thumbs` 每次 reload 都会再问一遍）。
 THUMB_BATCH = 12
+THUMB_CACHE_MAX = 128
 
 
 class _ThumbAsk(QObject):
@@ -1243,7 +1324,8 @@ class RecordCardDelegate(QStyledItemDelegate):
         QStyledItemDelegate.__init__(self, parent)
         self._model = model
         self._theme = qt_theme.DEFAULT_THEME
-        self._thumbs = {}  # 录像 id → QPixmap：同一张卡反复画不要每次都读磁盘
+        self._thumbs = OrderedDict()  # 录像 id → QPixmap：LRU 限容避免长列表无限增长
+        self._thumb_limit = THUMB_CACHE_MAX
         self._ask = None  # 正在补缩略图的那一批（_ThumbAsk）：一批跑完才问下一批
         self._stars = {}  # 行号 → 星星那一块：paint 时记下来，editorEvent 拿它判断点在不在星上
         self._checks = {}  # 行号 → 勾选框那一块（同上）
@@ -1290,17 +1372,26 @@ class RecordCardDelegate(QStyledItemDelegate):
     def set_theme(self, theme):
         self._theme = theme
 
+    def _put_thumb(self, key, shot):
+        self._thumbs[key] = shot
+        self._thumbs.move_to_end(key)
+        limit = max(1, int(getattr(self, "_thumb_limit", THUMB_CACHE_MAX) or THUMB_CACHE_MAX))
+        while len(self._thumbs) > limit:
+            self._thumbs.popitem(last=False)
+
     def thumb(self, card):
         """这一局的缩略图（网页 `/recordings/thumb` 那条路由读的就是 mp4 旁边那个 .jpg；
         没截成的壳里先不补——补要调 ffmpeg，第 14 轮再说）。"""
         key = str(card.get("id") or "")
-        if key not in self._thumbs:
-            shot = QPixmap()
-            jpg = panel_recordings.folder() / f"{key}.jpg"
-            if jpg.is_file():
-                shot.load(str(jpg))
-            self._thumbs[key] = shot
-        return self._thumbs[key]
+        if key in self._thumbs:
+            self._thumbs.move_to_end(key)
+            return self._thumbs[key]
+        shot = QPixmap()
+        jpg = panel_recordings.folder() / f"{key}.jpg"
+        if jpg.is_file():
+            shot.load(str(jpg))
+        self._put_thumb(key, shot)
+        return shot
 
     def clear_thumbs(self):
         self._thumbs.clear()
@@ -1351,7 +1442,7 @@ class RecordCardDelegate(QStyledItemDelegate):
         key, image = payload
         shot = QPixmap.fromImage(image)
         if not shot.isNull():
-            self._thumbs[key] = shot
+            self._put_thumb(key, shot)
         self.thumb_ed.emit(key)
 
     def editorEvent(self, event, model, option, index):
@@ -2346,7 +2437,8 @@ class RecordingsPage(_Themed, QWidget):
         only = bool(getattr(self._query, "unowned", False))
         self.unowned_toggle.setText(REC_UNOWNED_BACK if only else REC_UNOWNED_SHOW)
         if self.unowned_account.count() == 0:
-            self.unowned_account.addItems([name for _key, name in account_choices(self._conn)])
+            for key, name in account_choices(self._conn):
+                self.unowned_account.addItem(name, key)
         self.unowned_claim.setEnabled(self.unowned_account.count() > 0 and not only)
         self.unowned_bar.setVisible(True)
         return True
@@ -2359,8 +2451,9 @@ class RecordingsPage(_Themed, QWidget):
     def _claim_all(self):
         """`:85`「一键认领全部」：先问一句（`:77` 那个 onsubmit `confirm`），再按选中的账号认领。"""
         count = int(self._meta.get("unowned_count") or 0)
-        account = self.unowned_account.currentData() or self.unowned_account.currentText()
-        if not count or not account:
+        selected_key = self.unowned_account.currentData()
+        selected_name = self.unowned_account.currentText()
+        if not count or not (selected_key or selected_name):
             return 0
         answer = QMessageBox.question(self, REC_CLAIM_ALL, claim_confirm(count),
                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -2368,18 +2461,50 @@ class RecordingsPage(_Themed, QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return 0
         ids = [c.get("group") for c in unowned_cards(self._cards or []) if c.get("group")]
+        if not ids:
+            return 0
         try:
+            import panel_common
             import panel_recordings as _pr
             import recording_accounts
 
-            recording_accounts.claim_groups(ids, account, folder=_pr.folder(), db_name=str(self._conn),
-                                            resolve_group_files=lambda group: [], resolver=None)
-        except Exception as exc:  # noqa: BLE001  后端那一条要 Flask 的 g，壳里失败就说一句
+            view = panel_common.account_view(self._conn)
+            accounts = view.get("accounts") or []
+            target = next(
+                (a for a in accounts if selected_key is not None and str(a.get("id")) == str(selected_key)),
+                None,
+            )
+            if target is None and selected_name:
+                target = next(
+                    (a for a in accounts if selected_name in (a.get("display_name"), a.get("name"))),
+                    None,
+                )
+            if target is None:
+                self._note("请选择要认领到的游戏账号。")
+                return 0
+            cur_db = panel_common.db_path(self._conn)
+            cur_db_name = cur_db.name if cur_db is not None else None
+            iso = _pr._is_isolated_db(self._conn)
+            resolver = recording_accounts.cached_resolver(
+                self._conn, accounts, db_name=cur_db_name, isolated=iso
+            )
+            moved = recording_accounts.claim_groups(
+                ids,
+                target,
+                folder=_pr.folder(),
+                db_name=cur_db_name,
+                resolve_group_files=_pr.group_files,
+                resolver=resolver,
+            )
+            if moved:
+                _pr._invalidate_entries_cache()
+        except Exception as exc:  # noqa: BLE001
             self._note(f"没能认领：{exc}")
             return 0
         self.reload()
-        self._note(f"认领了 {len(ids)} 局到 {account}")
-        return len(ids)
+        target_name = target.get("display_name") or target.get("name") or str(target.get("id") or "")
+        self._note(f"认领了 {moved} 局到 {target_name}")
+        return moved
 
     def _empty_text(self, meta):
         """空态那四种说法（`:164-179`）：收藏 / 筛过 / 没录过 / 录像关着（介绍块）。"""
@@ -2438,7 +2563,7 @@ class RecordingsPage(_Themed, QWidget):
         """把条件摆回控件上（FilterSeg 的 _paint 和下拉的 set_items 都会发信号，所以先按住）。"""
         for widget in self._picks.values():
             widget.combo.blockSignals(True)
-        self.only._paint("" if self._query.favorites else "1")
+        self.only._paint("1" if self._query.favorites else "")
         self.kinds._paint(self._query.type)
         for name, widget in self._picks.items():
             widget.set_items(self._choices(name), getattr(self._query, name) or None)
