@@ -344,6 +344,8 @@ _AVATAR_MAX_THREADS = 4
 _avatar_pool = None
 _avatar_bridge = None
 _avatar_pending = {}
+_avatar_callbacks = {}
+_avatar_sizes = {}
 _avatar_gen = 0
 
 
@@ -397,21 +399,36 @@ def clear_avatar_cache():
     _avatar_gen += 1
     _AVATARS.clear()
     _avatar_pending.clear()
+    _avatar_callbacks.clear()
+    _avatar_sizes.clear()
     if _avatar_pool is not None and shiboken6.isValid(_avatar_pool):
         _avatar_pool.clear()
-    if _avatar_bridge is not None and shiboken6.isValid(_avatar_bridge):
-        _avatar_bridge.deleteLater()
+    bridge = _avatar_bridge
     _avatar_bridge = None
+    if bridge is not None and shiboken6.isValid(bridge):
+        try:
+            bridge.fetched.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        bridge.deleteLater()
 
 
-def avatar_pixmap(url, size=36):
-    """下载一个头像、裁成圆、缩到 `size`。失败回 None（调用处写回名字第一个字）。"""
+def avatar_pixmap(url, size=36, on_ready=None):
+    """命中缓存直接返回，未命中立即返回 None 并去重提交后台线程池异步拉取。"""
     if not url:
         return None
     if url in _AVATARS:
         return _AVATARS[url]
-    picture = _render_avatar(_fetch_avatar_bytes(url), size=size)
-    return _cache_avatar(url, picture)
+    if on_ready is not None:
+        _avatar_callbacks.setdefault(url, []).append(on_ready)
+    if QApplication.instance() is None:
+        return None
+    pool, bridge = _ensure_avatar_loader()
+    if url not in _avatar_pending:
+        _avatar_pending[url] = []
+        _avatar_sizes[url] = size
+        pool.start(_AvatarTask(_avatar_gen, url, bridge))
+    return None
 
 
 def follow_count(follow):
@@ -499,15 +516,22 @@ def _on_avatar_fetched(gen, url, data):
     if gen != _avatar_gen or QApplication.instance() is None:
         return
     waiters = _avatar_pending.pop(url, [])
-    picture = _cache_avatar(url, _render_avatar(data))
+    callbacks = _avatar_callbacks.pop(url, [])
+    size = _avatar_sizes.pop(url, 36)
+    picture = _cache_avatar(url, _render_avatar(data, size=size))
     for card in waiters:
         if (card is not None and shiboken6.isValid(card)
                 and getattr(card, "_avatar_url", "") == url
                 and getattr(card, "live", False)):
             card._apply_avatar_pixmap(picture)
+    for callback in callbacks:
+        try:
+            callback(url, picture)
+        except RuntimeError:
+            pass
 
 
-def _request_avatar(card, url):
+def _request_avatar(card, url, size=36):
     if not url:
         return
     if url in _AVATARS:
@@ -520,6 +544,7 @@ def _request_avatar(card, url):
             waiters.append(card)
         return
     _avatar_pending[url] = [card]
+    _avatar_sizes[url] = size
     pool.start(_AvatarTask(_avatar_gen, url, bridge))
 
 import app_settings  # 第 132 轮：多视角名册存哪（PICK_KEY，网页那边是 localStorage）
@@ -894,6 +919,8 @@ class StreamerCard(_Themed, QFrame):
             _request_avatar(self, self._avatar_url)
 
     def _apply_avatar_pixmap(self, picture):
+        if not shiboken6.isValid(self) or not shiboken6.isValid(self.avatar):
+            return
         self.avatar.setPixmap(picture if picture is not None else QPixmap())
         self.avatar.setText(self._avatar_initial if picture is None else "")
 
@@ -2230,16 +2257,22 @@ class EsportsPage(_Themed, QWidget):
                     timer.stop()
                 self._live_pending = False
                 self._asking = False
-                self.st_count.setText("没查到谁在播，可能是网络连不上")
                 self.set_statuses({})   # 每张卡照网页 `paint(card, undefined)` 写「没查到」
+                self.st_count.setText("没查到谁在播，可能是网络连不上")
+                self.st_count.setAccessibleDescription("没查到谁在播，可能是网络连不上")
+                self.st_refresh.setVisible(True)
+                self.st_refresh.setEnabled(True)
             return None
         if timer is not None and shiboken6.isValid(timer):
             timer.stop()
         self._live_pending = False
         self._asking = False
         if box.get("error"):
-            self.st_count.setText("没查到谁在播，可能是网络连不上")
             self.set_statuses({})
+            self.st_count.setText("没查到谁在播，可能是网络连不上")
+            self.st_count.setAccessibleDescription("没查到谁在播，可能是网络连不上")
+            self.st_refresh.setVisible(True)
+            self.st_refresh.setEnabled(True)
             return box
         self._data["event_counts"] = box["got"].get("events") or {}
         self.set_statuses(box["got"].get("streamers") or {})
@@ -2259,7 +2292,9 @@ class EsportsPage(_Themed, QWidget):
         self._data["follow"] = follow
         self.follow.set_follow(follow, self._statuses)
         self._place_streamers()   # 谁在播一变，两堆的内容就变（模板 `show()` 那一支）
-        self.st_count.setText(live_summary(self._statuses, len(self._data.get("streamers") or [])))
+        summary = live_summary(self._statuses, len(self._data.get("streamers") or []))
+        self.st_count.setText(summary)
+        self.st_count.setAccessibleDescription(summary)
         for event_id, card in self.cards.items():
             info = (self._data.get("event_counts") or {}).get(event_id)
             card.set_count(count_text(info))

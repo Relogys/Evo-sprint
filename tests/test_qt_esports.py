@@ -1453,12 +1453,16 @@ def avatar_and_interaction_checks():
             active[0] += 1
             if active[0] > peak[0]:
                 peak[0] = active[0]
+        if "corrupt.png" in url:
+            with lock:
+                active[0] -= 1
+            return _FakeResp(b"not-a-valid-image")
         gate.wait(2.0)
         with lock:
             active[0] -= 1
         return _FakeResp(png_bytes)
 
-    E._AVATARS.clear()
+    E.clear_avatar_cache()
     urllib.request.urlopen = _fake_urlopen
     cards = []
     try:
@@ -1480,6 +1484,12 @@ def avatar_and_interaction_checks():
             cards.append(card)
         elapsed = time.monotonic() - t0
         out["可见卡片 set_state 不阻塞主线程"] = elapsed < 0.8
+
+        # 直接调用 avatar_pixmap 也不阻塞主线程并去重
+        t_direct = time.monotonic()
+        direct_first = E.avatar_pixmap("https://img.example/v5.png")
+        direct_elapsed = time.monotonic() - t_direct
+        out["avatar_pixmap 主线程不阻塞并去重"] = direct_first is None and direct_elapsed < 0.3
 
         # 销毁其中一张并切换另一张为未开播 验证过期回调不崩溃且不覆盖新状态
         deleted_card = cards[1]
@@ -1506,11 +1516,25 @@ def avatar_and_interaction_checks():
         out["可见卡片头像回填到控件与缓存"] = (
             "https://img.example/v5.png" in E._AVATARS
             and E._AVATARS["https://img.example/v5.png"] is not None
-            and not cards[-1].avatar.pixmap().isNull())
+            and not cards[-1].avatar.pixmap().isNull()
+            and calls.count("https://img.example/v5.png") == 1)
         out["过期与已删除卡片回填安全丢弃"] = (
             not shiboken6.isValid(deleted_card)
             and switched_card.avatar.pixmap().isNull()
             and switched_card.avatar.text() == "V")
+
+        # 损坏字节写入 None 缓存且再次调用不重试
+        E.avatar_pixmap("https://img.example/corrupt.png")
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and "https://img.example/corrupt.png" not in E._AVATARS:
+            app.processEvents()
+            time.sleep(0.01)
+        app.processEvents()
+        E.avatar_pixmap("https://img.example/corrupt.png")
+        out["损坏字节保留占位并避免重复重试"] = (
+            "https://img.example/corrupt.png" in E._AVATARS
+            and E._AVATARS["https://img.example/corrupt.png"] is None
+            and calls.count("https://img.example/corrupt.png") == 1)
 
         # 隐藏卡片首次显示时触发懒加载
         hidden_card.show()
@@ -1537,7 +1561,7 @@ def avatar_and_interaction_checks():
                 card.deleteLater()
         app.processEvents()
 
-    # 2. _press_refresh 调用 _ask_live 并正确维护 _asking 与按钮禁用态
+    # 2. _press_refresh 调用 _ask_live 并正确维护 _asking、失败文案与按钮禁用态
     page = E.EsportsPage(data=fake_data(), defer=True, now=NOW)
     page.resize(1200, 800)
     page.show()
@@ -1582,6 +1606,17 @@ def avatar_and_interaction_checks():
             and page._asking is False
             and page.st_refresh.isEnabled()
             and page.streamer_cards["p1"].state.text() == "排位中")
+
+        # 刷新失败时保留失败文案并恢复按钮可点
+        E.live_statuses = lambda _data: (_ for _ in ()).throw(RuntimeError("boom"))
+        page.st_refresh.click()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and getattr(page, "_live_pending", False):
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        out["刷新失败后更新 st_count 并恢复按钮"] = (
+            "没查到" in page.st_count.text() and page.st_refresh.isEnabled())
     finally:
         fetch_gate.set()
         E.LIVE_ASK = real_ask
@@ -1590,7 +1625,7 @@ def avatar_and_interaction_checks():
         page.deleteLater()
         app.processEvents()
 
-    # 4. 关注过滤 + FollowSection 卡片点击 + FollowNotifyDialog 点击按钮关闭
+    # 4. 关注过滤 + FollowSection 卡片点击 + FollowNotifyDialog 点击是/否关闭
     app_settings.set_value(follows.KEY, [])
     app_settings.set_value(follows.NOTIFY_KEY, None)
     page2 = E.EsportsPage(data=fake_data(), defer=True, now=NOW)
@@ -1611,6 +1646,19 @@ def avatar_and_interaction_checks():
             and dlg is not None
             and not dlg.isVisible()
             and follows.notify() is True)
+
+        app_settings.set_value(follows.NOTIFY_KEY, None)
+        dlg_no = page2._ask_follow_notify("Oshinja")
+        app.processEvents()
+        no_opened = dlg_no is not None and dlg_no.isVisible()
+        if dlg_no is not None:
+            dlg_no.no.click()
+            app.processEvents()
+        out["FollowNotifyDialog 点不用通知后关闭并持久化"] = (
+            no_opened
+            and dlg_no is not None
+            and not dlg_no.isVisible()
+            and follows.notify() is False)
 
         page2.set_statuses({
             "p1": {"state": live_status.LIVE, "title": "排位中", "avatar": ""},
