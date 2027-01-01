@@ -2225,11 +2225,12 @@ def avatar_pixmap(avatar, size):
         shot.fill(Qt.GlobalColor.transparent)
         painter = QPainter(shot)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.setPen(Qt.PenStyle.NoPen)
         # 圆形裁剪（网页那边是 border-radius: 50%）
         clip = QPainterPath()
-        # ⚠ `drawPixmap` 只有 QPoint / QRect 那两个重载，**没有 QRectF 的**（第 6 次踩）
-        box = QRect(0, 0, size * 2, size * 2)
+        # DPR 已设为 2 时需在逻辑尺寸 size 内绘制 否则会被裁切为左上角四分之一
+        box = QRect(0, 0, int(size), int(size))
         clip.addEllipse(QRectF(box))
         painter.setClipPath(clip)
         painter.drawPixmap(box, source)
@@ -3611,6 +3612,14 @@ class SettingsPage(_Themed, QWidget):
         # `busy()` 已经是 False 了，`reload_shots` 自己会跳过，不用重复判断
         QTimer.singleShot(0, self, self.reload_shots)
 
+    def hideEvent(self, event):
+        self._stop_mic_test()
+        QWidget.hideEvent(self, event)
+
+    def closeEvent(self, event):
+        self._stop_mic_test()
+        QWidget.closeEvent(self, event)
+
     def _wipe(self):
         """第一次显示那一遍的残影擦干净（showEvent 里 updateGeometry 之后跑）。"""
         if not shiboken6.isValid(self):
@@ -4600,11 +4609,11 @@ class SettingsPage(_Themed, QWidget):
                 [f"把 {done.converted} 张总结页截图转成了 JPG"] if done.converted else [])
             text = f"已{'，'.join(parts)}，腾出 {size_text(done.freed)}"
             text += (f"。还有 {stuck} 张没处理（可能正被别的程序打开），关掉后再试一次" if stuck else "")
-            self.reload_shots()
+            self.reload_shots(force=True)
             return self._toast(text)
         if stuck:
             return self._toast(f"{stuck} 张截图没处理（可能正被别的程序打开），关掉后再试一次")
-        self.reload_shots()
+        self.reload_shots(force=True)
         return self._toast("没有可以删的截图")
 
     def _press_clear(self, _value=None):
@@ -4777,6 +4786,22 @@ class SettingsPage(_Themed, QWidget):
         player.play()
         return player
 
+    def _stop_mic_test(self):
+        """停止试录/测麦轮询定时器并释放媒体播放器文件句柄。"""
+        timer = getattr(self, "_test_timer", None)
+        if timer is not None and shiboken6.isValid(timer):
+            timer.stop()
+        player = getattr(self, "_mic_player", None)
+        if player is not None and shiboken6.isValid(player):
+            try:
+                player.stop()
+                from PySide6.QtCore import QUrl
+
+                # 清空媒体源释放 Windows 文件句柄 避免删除试录文件时被占用
+                player.setSource(QUrl())
+            except Exception:  # noqa: BLE001
+                pass
+
     def _poll(self, target, texts, done=None, interval=500):
         """每秒两次读 `target.status()`，状态没变就写同一行字，done / error / discarded 停。
 
@@ -4924,7 +4949,7 @@ class SettingsPage(_Themed, QWidget):
 
         return qt_shots.attach_block(self, shots, locked_)
 
-    def reload_shots(self):
+    def reload_shots(self, force=False):
         """数据栏那一块截图统计取真数（2026-12-21 第 80 轮补的接线）。
 
         网页那边是 `/settings/shots` 那个**懒路由**：设置页先打开、两行写着「正在统计…」，
@@ -4938,7 +4963,7 @@ class SettingsPage(_Themed, QWidget):
         if not shiboken6.isValid(self):
             return None
         block = self.shots_block()
-        if block is None or not shiboken6.isValid(block) or not block.busy():
+        if block is None or not shiboken6.isValid(block) or (not force and not block.busy()):
             return block
         self._shots_gen += 1
         gen = self._shots_gen
