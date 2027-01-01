@@ -345,28 +345,104 @@ def hover_checks():
 
 
 def lifecycle_checks():
-    """WaterCanvas 仅在可见时运行 80ms 定时器，隐藏或关闭后立即停止。"""
+    """WaterCanvas 静止时停表，仅在可见且注入波纹时运行 80ms 定时器，衰减归零/隐藏/关闭后停止。"""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
     out = {}
     wc = F.WaterCanvas(level=0.5, width=180, height=34)
     out["未显示时定时器不启动"] = not wc._timer.isActive()
     wc.show()
     app.processEvents()
-    out["show 后定时器启动"] = wc._timer.isActive()
+    out["静止 show 时定时器不空转"] = not wc._timer.isActive()
+    y = wc.water_y() + 4.0
+    for x in (20.0, 90.0):
+        wc.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, QPointF(x, y), QPointF(x, y),
+                                      Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    out["悬停注入波纹后按需启动定时器"] = wc._timer.isActive()
     wc.hide()
     app.processEvents()
     out["hide 后定时器停止"] = not wc._timer.isActive()
     wc.show()
     app.processEvents()
-    out["再次 show 后定时器恢复"] = wc._timer.isActive()
+    out["带波纹再次 show 后定时器恢复"] = wc._timer.isActive()
+    for _ in range(60):
+        wc.paint()
+    out["波纹衰减归零后自动停表"] = wc._hover_amp == 0.0 and not wc._timer.isActive()
     wc.close()
     app.processEvents()
     out["close 后定时器停止"] = not wc._timer.isActive()
     return out
 
 
+def async_and_wiring_checks():
+    """FinanceCard.open 接线、WA_DeleteOnClose、异步 finance_view/load_async 与鼠标透传移除。"""
+    import threading
+    import time
+    from PySide6.QtCore import QCoreApplication, QEvent, Qt
+    import finance_data
+
+    out = {}
+    card = F.FinanceCard(data=VIEW)
+    out["WaterCanvas 不屏蔽鼠标事件"] = not card.water.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    # FinanceCard.open 点击打开带 WA_DeleteOnClose 的 FinanceDialog
+    opened_payloads = []
+    card.opened.connect(opened_payloads.append)
+    card.open.click()
+    app.processEvents()
+    dlg = card._dialog
+    out["FinanceCard.open 发射 opened 并打开弹窗"] = (
+        isinstance(dlg, F.FinanceDialog) and len(opened_payloads) == 1 and opened_payloads[0] is VIEW)
+    out["open_finance 弹窗具 WA_DeleteOnClose"] = (
+        dlg is not None and dlg.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
+    if dlg is not None:
+        destroyed = []
+        dlg.destroyed.connect(lambda *_: destroyed.append(True))
+        dlg.close()
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        out["关窗后自动销毁并清空引用"] = bool(destroyed) and card._dialog is None
+
+    # finance_view 不阻塞主线程 且 load_async 在后台线程运行并在失败时恢复按钮
+    main_tid = threading.get_ident()
+    seen_tids = []
+    real_get = finance_data.get
+
+    def fake_get(allowed=True, force=False, now=None):
+        seen_tids.append((allowed, threading.get_ident()))
+        if not allowed:
+            return {"data": None, "off": True, "error": None, "ok": False, "missing": False, "fetched": None}
+        return {"data": None, "off": False, "error": "网络超时", "ok": False, "missing": False, "fetched": None}
+
+    finance_data.get = fake_get
+    try:
+        done_evt = threading.Event()
+        got_cb = []
+        instant = F.finance_view(allowed=True, force=True, on_done=lambda res: (got_cb.append(res), done_evt.set()))
+        out["finance_view 立即返回缓存态不阻塞"] = instant["state"] == "off"
+        out["finance_view 后台回调在工作线程执行"] = (
+            done_evt.wait(1.0) and bool(got_cb) and got_cb[0]["state"] == "error"
+            and any(allowed and tid != main_tid for allowed, tid in seen_tids))
+
+        card.load_async(allowed=True, force=True)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and (card._loading or not card.load.isEnabled()):
+            app.processEvents()
+            time.sleep(0.005)
+        app.processEvents()
+        out["load_async 失败后恢复按钮并提示中文错误"] = (
+            card.load.isEnabled() is True and "网络超时" in card.hint.text())
+    finally:
+        finance_data.get = real_get
+    card.deleteLater()
+    return out
+
+
 groups = (("money_checks", money_checks), ("state_checks", state_checks),
           ("card_checks", card_checks), ("dialog_checks", dialog_checks), ("px_checks", px_checks),
-          ("hover_checks", hover_checks), ("lifecycle_checks", lifecycle_checks))
+          ("hover_checks", hover_checks), ("lifecycle_checks", lifecycle_checks),
+          ("async_and_wiring_checks", async_and_wiring_checks))
 def main():
     good = total = 0
     for name, func in groups:
