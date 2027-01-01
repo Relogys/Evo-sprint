@@ -552,9 +552,10 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     # 输出被管道接走时（| tail、release.py）Windows 默认是 GBK，打不出 ✅：和 fake_game 一样改成 UTF-8
     # （以前主进程 import 了 fake_game，顺带改了；现在主进程不 import 各组）
-    sys.stdout.reconfigure(encoding="utf-8")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
     one = option(argv, ("--one",))
     if one:
         return run_one(one)
@@ -566,7 +567,7 @@ def main(argv=None):
               f"`code/`，**一个语法错误就是全部瞎**", flush=True)
         for name, lineno, col, raw in bad:
             print(f"  {name}:{lineno}:{col}  {raw}", flush=True)
-        return 1
+        return False
     jobs = max(1, int(option(argv, ("-j", "--jobs"), max(1, (os.cpu_count() or 2) // 2))))
     tests = all_tests()
     if "--quick" in argv:
