@@ -1521,13 +1521,170 @@ def async_shots_and_timer_checks():
     return out
 
 
+def avatar_shots_mic_lifecycle_checks():
+    """致谢头像 DPR 渲染、清理截图刷新统计与麦克风测试生命周期契约测试。"""
+    import time
+    from unittest import mock
+
+    import shiboken6
+    from PySide6.QtCore import QCoreApplication, QEvent, QTimer, QUrl
+    from PySide6.QtGui import QCloseEvent, QColor, QHideEvent, QImage, QPainter
+
+    import panel_common
+    import qt_shots
+    import screenshots
+
+    out = {}
+
+    # 1. avatar_pixmap 四象限均完整渲染而非仅左上 1/4，且四角透明圆形裁剪
+    avatar_dir = _TMP / "avatar_dpr_check"
+    static_dir = avatar_dir / "static"
+    static_dir.mkdir(parents=True, exist_ok=True)
+    src_img = QImage(64, 64, QImage.Format.Format_ARGB32)
+    src_img.fill(QColor(0, 0, 0, 255))
+    p = QPainter(src_img)
+    p.fillRect(0, 0, 32, 32, QColor(220, 40, 40, 255))
+    p.fillRect(32, 0, 32, 32, QColor(40, 200, 60, 255))
+    p.fillRect(0, 32, 32, 32, QColor(40, 90, 230, 255))
+    p.fillRect(32, 32, 32, 32, QColor(235, 210, 40, 255))
+    p.end()
+    src_img.save(str(static_dir / "quad_test.png"))
+    S._AVATAR_PIXMAPS.pop(("quad_test.png", 28), None)
+    with mock.patch.object(panel_common, "PANEL_DIR", avatar_dir):
+        pix = S.avatar_pixmap("quad_test.png", 28)
+    S._AVATAR_PIXMAPS.pop(("quad_test.png", 28), None)
+    img = pix.toImage() if pix is not None else QImage()
+    w, h = img.width(), img.height()
+    # 物理缓冲 56x56 四象限中心采样 (w/4, h/4) 等确认完整缩放入圆内
+    tl = img.pixelColor(w // 4, h // 4) if w >= 4 else QColor(0, 0, 0, 0)
+    tr = img.pixelColor(w * 3 // 4, h // 4) if w >= 4 else QColor(0, 0, 0, 0)
+    bl = img.pixelColor(w // 4, h * 3 // 4) if w >= 4 else QColor(0, 0, 0, 0)
+    br = img.pixelColor(w * 3 // 4, h * 3 // 4) if w >= 4 else QColor(0, 0, 0, 0)
+    br_corner = img.pixelColor(w - 1, h - 1) if w >= 4 else QColor(0, 0, 0, 255)
+    out["avatar_pixmap 四象限均完整渲染无 DPR 裁切"] = (
+        pix is not None
+        and pix.devicePixelRatio() == 2.0
+        and tl.alpha() > 200 and tl.red() > 150 and tl.green() < 100
+        and tr.alpha() > 200 and tr.green() > 150 and tr.red() < 100
+        and bl.alpha() > 200 and bl.blue() > 150 and bl.red() < 100
+        and br.alpha() > 200 and br.red() > 150 and br.green() > 150
+        and br_corner.alpha() == 0
+    )
+
+    # 2. _clean_shots 在 block.busy()==False 时强制重新统计截图数量与体积
+    page = S.SettingsPage(data=S.collect(shown={"video": True}), defer=False)
+    try:
+        section = page.pages["data"]
+        section.fill(S.DATA_ROWS)
+        stale = qt_shots.shots_data(count=10, size=10240, cleaned=(6, 0, 6144))
+        block = qt_shots.attach_block(page, stale, False)
+        usage_block = getattr(section, "_shots_usage", None)
+        was_not_busy = not block.busy()
+        fresh = qt_shots.shots_data(count=0, size=0, cleaned=(0, 0, 0))
+        cleaned_done = screenshots.Cleaned(deleted=6, converted=0, freed=6144)
+        cleaned_left = screenshots.Cleaned(deleted=0, converted=0, freed=0)
+        collect_calls = []
+
+        def fake_collect(conn=None):
+            collect_calls.append(conn)
+            return fresh
+
+        with (
+            mock.patch.object(screenshots, "clean_up", return_value=cleaned_done),
+            mock.patch.object(screenshots, "cleanable", return_value=cleaned_left),
+            mock.patch.object(qt_shots, "collect", side_effect=fake_collect),
+            mock.patch.object(screenshots, "in_project", return_value=False),
+        ):
+            page._clean_shots(None)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and block.shots() != fresh:
+                app.processEvents()
+                time.sleep(0.01)
+            app.processEvents()
+
+        out["_clean_shots 清理后强制刷新截图统计"] = (
+            was_not_busy
+            and len(collect_calls) == 1
+            and block.shots() == fresh
+            and usage_block is not None
+            and "0" in usage_block.usage.text()
+        )
+    finally:
+        if shiboken6.isValid(page):
+            page.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            app.processEvents()
+
+    # 3. hideEvent / closeEvent 停止 _test_timer 并清空 _mic_player 源，未启动时安全无操作
+    page_idle = S.SettingsPage(data=S.collect(shown={"video": True}), defer=False)
+    try:
+        idle_ok = True
+        try:
+            page_idle.hideEvent(QHideEvent())
+            page_idle.closeEvent(QCloseEvent())
+        except Exception:  # noqa: BLE001
+            idle_ok = False
+        out["未启动测麦时 hideEvent/closeEvent 安全无操作"] = idle_ok
+    finally:
+        if shiboken6.isValid(page_idle):
+            page_idle.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            app.processEvents()
+
+    class _FakePlayer:
+        def __init__(self):
+            self.stopped = 0
+            self.sources = []
+
+        def stop(self):
+            self.stopped += 1
+
+        def setSource(self, url):
+            self.sources.append(url)
+
+    page_mic = S.SettingsPage(data=S.collect(shown={"video": True}), defer=False)
+    try:
+        timer = QTimer(page_mic)
+        timer.setInterval(500)
+        timer.start()
+        fake_player = _FakePlayer()
+        page_mic._test_timer = timer
+        page_mic._mic_player = fake_player
+        page_mic.hideEvent(QHideEvent())
+        hide_stopped = (
+            not timer.isActive()
+            and fake_player.stopped == 1
+            and len(fake_player.sources) == 1
+            and isinstance(fake_player.sources[0], QUrl)
+            and fake_player.sources[0].isEmpty()
+        )
+        timer.start()
+        page_mic.closeEvent(QCloseEvent())
+        close_stopped = (
+            not timer.isActive()
+            and fake_player.stopped == 2
+            and len(fake_player.sources) == 2
+            and isinstance(fake_player.sources[1], QUrl)
+            and fake_player.sources[1].isEmpty()
+        )
+        out["hideEvent/closeEvent 停止 _test_timer 并清空 _mic_player 源"] = hide_stopped and close_stopped
+    finally:
+        if shiboken6.isValid(page_mic):
+            page_mic.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            app.processEvents()
+
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("collect_checks", collect_checks),
           ("widget_checks", widget_checks), ("page_checks", page_checks),
           ("about_checks", about_checks), ("about_card_checks", about_card_checks), ("side_checks", side_checks),
           ("narrow_checks", narrow_checks), ("hotkey_checks", hotkey_checks), ("px_checks", px_checks),
           ("page_px_checks", page_px_checks), ("switch_key_checks", switch_key_checks), ("nav_pill_checks", nav_pill_checks),
           ("switch_aria_checks", switch_aria_checks),
-          ("async_shots_and_timer_checks", async_shots_and_timer_checks))
+          ("async_shots_and_timer_checks", async_shots_and_timer_checks),
+          ("avatar_shots_mic_lifecycle_checks", avatar_shots_mic_lifecycle_checks))
 def main():
     good = total = 0
     for name, func in groups:

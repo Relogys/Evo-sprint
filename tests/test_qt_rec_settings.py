@@ -671,6 +671,16 @@ def move_checks():
         FakeMove.problem = None
         panel._move_poll()
         out["⑥ done 清掉来源"] = app_settings.load().get("recording_move_from") is None
+
+        # ⑧ 缺少 move_start 属性时 _move_poll 不抛 AttributeError
+        del panel.section.move_start
+        no_attr_err = True
+        try:
+            panel._move_poll()
+        except AttributeError:
+            no_attr_err = False
+        out["⑧ 缺 move_start 时 _move_poll 不抛 AttributeError"] = no_attr_err
+
         panel._move_t.stop()
         panel.deleteLater()
         app.processEvents()
@@ -679,6 +689,32 @@ def move_checks():
             sys.modules["recording_move"] = saved
         else:
             sys.modules.pop("recording_move", None)
+
+    # ⑨ test_delete 在 test.delete() 前先调用宿主 _stop_mic_test 释放播放器句柄
+    import panel_recordings as PR
+
+    order = []
+
+    class _FakeHost(QWidget):
+        def _stop_mic_test(self):
+            order.append("stop_mic")
+
+    class _FakeRecTest:
+        def delete(self):
+            order.append("delete")
+            return None
+
+    host = _FakeHost()
+    sec = R.RecSection(host)
+    old_test = PR.recording_test
+    PR.recording_test = _FakeRecTest()
+    try:
+        R.save_row(sec, "test_delete", None)
+    finally:
+        PR.recording_test = old_test
+        host.deleteLater()
+        app.processEvents()
+    out["⑨ test_delete 删除前先调宿主 _stop_mic_test"] = order == ["stop_mic", "delete"]
     return out
 
 
