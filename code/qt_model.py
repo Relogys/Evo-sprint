@@ -196,8 +196,32 @@ class MatchModel(QAbstractTableModel):
 
 
 # 数据库列名 → `panel_rows.view()` 那份的键名（第 10 轮起 model 里那一行可能是 view 的输出）
-VIEW_FIELD = {"rp_delta": "rp", "placement": "badge", "kills": "kda", "assists": "kda", "knockdowns": "kda"}
+VIEW_FIELD = {
+    "rp_delta": "rp",
+    "placement": "placement",
+    "ended_at": "time",
+    "survival_time": "survival",
+    "kills": "kda",
+    "assists": "kda",
+    "knockdowns": "kda",
+}
 VIEW_PART = {"kills": 0, "assists": 1, "knockdowns": 2}  # 击杀 / 助攻 / 击倒拼在 kda 那一格（"5 / 2 / 1"）
+_MISSING_TEXT = {"", "-", "—", "−"}
+
+
+def _is_missing(value):
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() in _MISSING_TEXT
+    return False
+
+
+def _mmss_seconds(text):
+    parts = str(text).strip().split(":")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        return int(parts[0]) * 60 + int(parts[1])
+    return None
 
 
 def _number(text):
@@ -218,19 +242,31 @@ def _sort_raw(row, field):
         if key == "kda" and field in VIEW_PART:
             parts = str(value or "").split("/")
             value = parts[VIEW_PART[field]].strip() if len(parts) == 3 else None
+        if _is_missing(value):
+            return None
+        if field == "survival_time":
+            secs = _mmss_seconds(value)
+            if secs is not None:
+                return secs
         number = _number(value)
         return number if number is not None else value
-    return _raw(row, field)
+    value = _raw(row, field)
+    if _is_calibration(row) and value is None:
+        if field == "ended_at":
+            value = _raw(row, "read_at") or _raw(row, "time")
+        elif field == "rp_delta":
+            value = _number(_raw(row, "rp"))
+    return None if _is_missing(value) else value
 
 
 def _sort_value(value):
     """排序用的键：空值给一个最小的键，配上 reverse 就成了「升序在最前、降序在最后」——
     和 SQLite 的 ORDER BY 一样，网页上点表头就是这个顺序。数字比数字、文字比文字（不混类型）。"""
-    if value is None:
-        return (-1, 0.0)
-    if isinstance(value, (int, float)):
-        return (0, float(value))
-    return (0, value) if isinstance(value, str) else (0, str(value))
+    if _is_missing(value):
+        return (-1, 0, 0.0)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (0, 0, float(value))
+    return (0, 1, value if isinstance(value, str) else str(value))
 
 
 def _raw(row, key):

@@ -1271,6 +1271,137 @@ def signal_note_timer_checks(conn, checks):
     app.processEvents()
 
 
+def sort_star_account_unfav_checks(checks):
+    """搜索/排序后星标与双击对齐 多账号切全部账号清空 names 与 UnfavDialog 取消分支"""
+    import panel_recordings
+    from PySide6.QtWidgets import QDialog
+
+    db_path = _TEMP / "qt-matches-sort-star-unfav.db"
+    if db_path.exists():
+        db_path.unlink()
+    conn = storage.connect(str(db_path))
+    try:
+        conn.execute("INSERT INTO game_accounts (account_id, created_at) VALUES (?, ?)", (1, "2026-11-01"))
+        conn.execute("INSERT INTO player_names (name_key, account_id, confirmed) VALUES (?, ?, 1)", ("主号", 1))
+        conn.execute("INSERT INTO game_accounts (account_id, created_at) VALUES (?, ?)", (2, "2026-12-01"))
+        conn.execute("INSERT INTO player_names (name_key, account_id, confirmed) VALUES (?, ?, 1)", ("小号", 2))
+        rows_data = [
+            ("2026-12-10 20:00:00", "小号", 2, "Bloodhound", "World's Edge", "ranked", 5, 2, 500, 300, 10),
+            ("2026-12-09 20:00:00", "小号", 2, "Wraith", "Storm Point", "ranked", 1, 8, 2200, 900, 80),
+            ("2026-12-08 20:00:00", "小号", 2, "Wraith", "World's Edge", "ranked", 12, 1, None, None, None),
+            ("2026-12-07 20:00:00", "主号", 1, "Crypto", "Storm Point", "ranked", 3, 4, 1400, 600, 35),
+        ]
+        for ended_at, pname, aid, legend, mp, mode, pl, kills, dmg, surv, rp in rows_data:
+            conn.execute(
+                "INSERT INTO matches (ended_at, player_name, account_id, legend, map, mode, placement, "
+                "kills, damage, survival_time, rp_delta) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (ended_at, pname, aid, legend, mp, mode, pl, kills, dmg, surv, rp),
+            )
+        conn.commit()
+
+        page = qt_matches.MatchesPage(conn)
+        page.resize(1240, 760)
+        page.show()
+        page.bar.season._buttons[-1].click()  # 全部赛季
+
+        # 1. 多账号切回「全部账号」清空 names 并显示全部 4 局
+        page.bar.account.setCurrentIndex(0)
+        checks["切全部账号时清空 query.names 且 account_id 为 None"] = (
+            page.query().account_id is None and page.query().names is None)
+        checks["切全部账号后返回全部账号对局"] = page._total == 4
+
+        # 2. 搜索后 model 仍为视图字典 双击可展开 且星标命中当前可见行
+        page.bar.search.setText("wraith")
+        search_rows = page.model.rows()
+        first_search_id = qt_model._raw(search_rows[0], "id") if search_rows else None
+        checks["搜索保留视图行 id 字段"] = first_search_id is not None and len(search_rows) == 2
+        if search_rows:
+            page._row_clicked(page.model.index(0, 0))
+        checks["搜索后双击第 0 行能正确展开对应对局"] = (
+            first_search_id is not None and str(page._open_id) == str(first_search_id))
+
+        # 搜索后点星标应命中搜索结果第 0 行而非 self._views[0]
+        top_view_id = int(page._views[0]["id"])
+        page._star_clicked(0)
+        checks["搜索后点第 0 行星标命中当前可见行而非 self._views[0]"] = (
+            first_search_id is not None
+            and first_search_id != top_view_id
+            and storage.get_match(conn, int(first_search_id))["favorite"] == 1
+            and storage.get_match(conn, top_view_id)["favorite"] == 0)
+
+        # 搜索结果为空后点击排序和星标均不抛异常
+        empty_search_ok = True
+        try:
+            page.bar.search.setText("不存在的传奇名")
+            page._sort_clicked(6)
+            page._star_clicked(0)
+        except Exception:
+            empty_search_ok = False
+        checks["搜索为空后点表头排序或星标不抛异常"] = empty_search_ok and page.model.rowCount() == 0
+
+        # 3. 排序后点第 0 行星标命中排序后的第 0 行
+        page.bar.search.setText("")
+        page._sort_clicked(6)  # 伤害降序 最高 2200 排在第 0 行
+        sorted_first_id = int(page.model.row_at(0)["id"])
+        before_fav = storage.get_match(conn, sorted_first_id)["favorite"]
+        page._star_clicked(0)
+        checks["排序后点第 0 行星标命中排序后真实对局"] = (
+            sorted_first_id != top_view_id
+            and storage.get_match(conn, sorted_first_id)["favorite"] == (0 if before_fav else 1))
+
+        # 4. UnfavDialog 返回 / 关闭 / 先看录像三种分支均不误删收藏且不翻转星标
+        target_id = sorted_first_id
+        storage.update_match(conn, target_id, {"favorite": 1})
+        page.reload()
+        target_view = next(r for r in page.model.rows() if int(r["id"]) == target_id)
+
+        real_fav = panel_recordings.favorite_for_match
+        real_dlg = qt_matches.UnfavDialog
+        calls = []
+
+        def fake_fav(mid, enabled, choice=None, expected_id=None, conn=None):
+            calls.append((mid, enabled, choice, expected_id))
+            return {"confirm": 888} if (not enabled and not choice) else {}
+
+        try:
+            watched = []
+            page.watch_video.connect(watched.append)
+            for label, mode_kind in (("cancel", "cancel"), ("close", "close"), ("watch", "watch")):
+                calls.clear()
+                watched.clear()
+                storage.update_match(conn, target_id, {"favorite": 1})
+                page.reload()
+                target_view = next(r for r in page.model.rows() if int(r["id"]) == target_id)
+
+                class StubDlg(real_dlg):
+                    def exec(self):
+                        if mode_kind == "cancel":
+                            self._pick("cancel")
+                            return self.result()
+                        if mode_kind == "close":
+                            self.reject()
+                            return int(QDialog.DialogCode.Rejected)
+                        self._pick("watch")
+                        return self.result()
+
+                qt_matches.UnfavDialog = StubDlg
+                panel_recordings.favorite_for_match = fake_fav
+                page.toggle_star(target_view)
+                db_fav = storage.get_match(conn, target_id)["favorite"]
+                ui_view = next(r for r in page.model.rows() if int(r["id"]) == target_id)
+                watch_ok = (watched == ["888"]) if mode_kind == "watch" else (watched == [])
+                checks[f"UnfavDialog {label} 分支不调 finish_favorite 不改库不翻星标"] = (
+                    len(calls) == 1 and db_fav == 1 and bool(ui_view["favorite"]) is True and watch_ok)
+        finally:
+            qt_matches.UnfavDialog = real_dlg
+            panel_recordings.favorite_for_match = real_fav
+
+        page.close()
+        page.deleteLater()
+    finally:
+        conn.close()
+
+
 def main():
     app = QApplication(["test_qt_matches"])
     checks = {}
@@ -1318,6 +1449,7 @@ def main():
     px_checks(page, checks)
     evidence_tip_checks(page, checks)
     signal_note_timer_checks(conn, checks)
+    sort_star_account_unfav_checks(checks)
 
     ok = report(checks)
     app.processEvents()
