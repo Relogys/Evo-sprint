@@ -517,12 +517,27 @@ __all__ = ["SEASON_NAME", "SEASON_DESC", "SEASON_DESC_ACTIVE", "SEASON_LIVE", "S
            "svg_path"]
 
 # ---------- Qt 那一半 ----------
-from PySide6.QtCore import QTimer, Qt, Signal
+import shiboken6
+from PySide6.QtCore import QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
 
 from qt_feedback import _Themed
+
+
+def _format_adapter(item):
+    """格式化网卡下拉项文案并保留原始数据。"""
+    if isinstance(item, dict):
+        name = str(item.get("name") or "").strip()
+        ip = str(item.get("ip") or "").strip()
+        if name and ip:
+            label = f"{name} ({ip})"
+        else:
+            label = name or ip or "未知网卡"
+        return label, dict(item)
+    text = str(item).strip() if item is not None else ""
+    return (text or "未知网卡"), item
 
 
 class _T2(_Themed, QFrame):
@@ -701,7 +716,7 @@ class SeasonImport(_T2):
         # 「点"开始录入"以后的 10 分钟里……」每行挤三四个字。`Maximum` = 只按 sizeHint 那么宽
         self.review = QDialogButtonBox(self)
         self.review.setObjectName("evoSeasonReview")
-        self.review.addButton(SEASON_GO_REVIEW, QDialogButtonBox.ButtonRole.ActionRole)
+        self.review_btn = self.review.addButton(SEASON_GO_REVIEW, QDialogButtonBox.ButtonRole.RejectRole)
         self.review.rejected.connect(lambda: self.asked_review.emit())
         side.addWidget(self.review, 0)
         self.button = QDialogButtonBox(self)
@@ -784,6 +799,26 @@ class SeasonImport(_T2):
         else:
             self.asked_start.emit(self._next)
         return self._next
+
+    def _stop_tick(self):
+        timer = getattr(self, "_tick", None)
+        if timer is not None and shiboken6.isValid(timer):
+            timer.stop()
+
+    def showEvent(self, event):
+        QFrame.showEvent(self, event)
+        timer = getattr(self, "_tick", None)
+        if (self._mode.get("active") and int(self._mode.get("remaining") or 0) > 0
+                and timer is not None and shiboken6.isValid(timer) and not timer.isActive()):
+            timer.start()
+
+    def hideEvent(self, event):
+        self._stop_tick()
+        QFrame.hideEvent(self, event)
+
+    def closeEvent(self, event):
+        self._stop_tick()
+        QFrame.closeEvent(self, event)
 
     def _on_tick(self):
         """每秒走一下：到 0 停下（模板那边没在改就 reload）。"""
@@ -875,7 +910,7 @@ class CalNotices(_T2):
         actions.addWidget(self.dismiss, 0)
         self.center = QDialogButtonBox(guide)
         self.center.setObjectName("evoCalCenter")
-        self.center.addButton("识别校准中心", QDialogButtonBox.ButtonRole.ActionRole)
+        self.center_btn = self.center.addButton("识别校准中心", QDialogButtonBox.ButtonRole.RejectRole)
         self.center.rejected.connect(lambda: self.asked_center.emit())
         actions.addWidget(self.center, 0)
         actions.addStretch(1)
@@ -939,6 +974,7 @@ class CalNotices(_T2):
         self.res_list.setText("、".join(pending_areas(self._status)))
         for row in self.steps:
             row.setParent(None)
+            row.deleteLater()
         self.steps = []
         for step in onboarding_steps(self._onboarding):
             row = StepRow(self, step)
@@ -1044,20 +1080,28 @@ class PhoneTransferDialog(_Themed, QDialog):
         self.status.setWordWrap(True)
         box.addWidget(self.status)
         self.buttons = QDialogButtonBox()
-        self.buttons.addButton(PHONE_CLOSE, QDialogButtonBox.ButtonRole.ResetRole)
+        self.close_btn = self.buttons.addButton(PHONE_CLOSE, QDialogButtonBox.ButtonRole.RejectRole)
         self.retry = self.buttons.addButton(PHONE_RETRY, QDialogButtonBox.ButtonRole.AcceptRole)
         self.buttons.accepted.connect(lambda: self.asked_retry.emit())
-        self.buttons.rejected.connect(self.close)
+        self.buttons.rejected.connect(self.reject)
         box.addWidget(self.buttons)
+        self.adapter.setPlaceholderText("暂无可用网卡")
+        with QSignalBlocker(self.adapter):
+            for item in adapters or []:
+                label, data = _format_adapter(item)
+                self.adapter.addItem(label, data)
+            if self.adapter.count() > 0:
+                self.adapter.setCurrentIndex(0)
         self.adapter.currentIndexChanged.connect(lambda _=None: self.asked_generate.emit())
-        for name in adapters or []:
-            self.adapter.addItem(str(name))
         self.set_ready(False, "")
 
     def adapter_count(self):
         return self.adapter.count()
 
     def current_adapter(self):
+        data = self.adapter.currentData()
+        if isinstance(data, dict) and data.get("name"):
+            return str(data["name"])
         return self.adapter.currentText()
 
     def status_text(self):
@@ -1163,6 +1207,7 @@ class NoticeLog(_Themed, QScrollArea):
     def set_log(self, log=None, version=None):
         for one in self.blocks:
             one.setParent(None)
+            one.deleteLater()
         self.blocks = []
         got = log_versions(log, version if version is not None else getattr(self, "_version", ""))
         self._version = version if version is not None else getattr(self, "_version", "")
@@ -1231,6 +1276,7 @@ class ApexConfigDialog(_Themed, QDialog):
     def set_diff(self, diff=None):
         for one in self.lines:
             one.setParent(None)
+            one.deleteLater()
         self.lines = []
         for line in apex_diff_lines(diff):
             row = QLabel(line)
@@ -1385,12 +1431,15 @@ def _season_press(page, what, target=""):
     import season_import
 
     if what == "review":
-        key = "settings.page" if str(target or "").rstrip("/").endswith("settings.page") else ""
+        key = "stats"
         window = page.window() if hasattr(page, "window") else None
-        if key and window is not None and hasattr(window, "show_page"):
+        if window is not None and hasattr(window, "show_page"):
             window.show_page(key)
+            stats_page = window.current_page() if hasattr(window, "current_page") else None
+            if stats_page is not None and hasattr(stats_page, "pick_tab"):
+                stats_page.pick_tab("seasons")
             return key
-        return target
+        return key
     if what == "start":
         season_import.start()
         page.reload_season()

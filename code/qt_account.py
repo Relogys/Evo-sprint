@@ -34,13 +34,16 @@
 from __future__ import annotations
 
 import pathlib
+import threading
 from datetime import date, datetime, timedelta
 
+import shiboken6
 from PySide6.QtCore import QAbstractTableModel, Qt, Signal
-from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QStyle,
-                               QStyledItemDelegate, QTableView, QVBoxLayout, QWidget)
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QGridLayout,
+                               QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+                               QScrollArea, QStyle, QStyledItemDelegate, QTableView, QVBoxLayout,
+                               QWidget)
 
 import account
 import app_settings
@@ -998,16 +1001,20 @@ class AccountBlock(_Themed, QFrame):
                 widget.deleteLater()
         if account_row.get("confirmed"):
             self.summary.setText(MANAGE_DONE)
-            self.manage_box.addWidget(DisplayRow(account_row["id"], account_row.get("display_name") or "", self.manage))
+            display = DisplayRow(account_row["id"], account_row.get("display_name") or "", self.manage)
+            display.asked_rename.connect(self.asked_rename.emit)
+            self.manage_box.addWidget(display)
             for one in account_row.get("name_stats") or []:
                 row = NameMoveRow(account_row["id"], one.get("name") or "",
                                   NAME_LINE.format(games=one.get("games") or 0, last=one.get("last_text") or "—"),
                                   accounts, selected=account_row["id"], parent=self.manage)
+                row.asked_move.connect(self.asked_move.emit)
                 self.manage_box.addWidget(row)
         else:
             self.summary.setText(MANAGE_PENDING)
             row = NameMoveRow(account_row["id"], account_row.get("name") or "", PENDING_DESC,
                               accounts, selected="new", parent=self.manage, pending=True)
+            row.asked_move.connect(self.asked_move.emit)
             self.manage_box.addWidget(row)
         return self._row
 
@@ -1338,8 +1345,9 @@ class RestoreDialog(_Themed, QFrame):
     DIALOG_WIDTH = 520  # `_Themed`：网页 `.dialog` 那一档
 
     def __init__(self, parent=None):
-        QFrame.__init__(self, parent if isinstance(parent, QWidget) else None)
+        QFrame.__init__(self, parent if isinstance(parent, QWidget) else None, Qt.WindowType.Dialog)
         self.setObjectName("evoRestoreDialog")
+        self.setWindowTitle(RESTORE_TITLE)
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 14, 18, 14)
         box.setSpacing(8)
@@ -1450,8 +1458,9 @@ class EmailDialog(_Themed, QFrame):
     asked_change = Signal(str, str)  # (email, code)
 
     def __init__(self, parent=None):
-        QFrame.__init__(self, parent if isinstance(parent, QWidget) else None)
+        QFrame.__init__(self, parent if isinstance(parent, QWidget) else None, Qt.WindowType.Dialog)
         self.setObjectName("evoEmailDialog")
+        self.setWindowTitle(EMAIL_TITLE)
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 14, 18, 14)
         box.setSpacing(8)
@@ -1516,7 +1525,7 @@ class EmailDialog(_Themed, QFrame):
         self.apply_theme()
 
     def _changed(self):
-        self.ok.setEnabled(bool(self.email.text().strip()) and self.code_row.isVisible()
+        self.ok.setEnabled(bool(self.email.text().strip()) and self._code_sent
                            and bool(self.code.text().strip()))
         return self.ok.isEnabled()
 
@@ -1553,8 +1562,9 @@ class AccountDeleteDialog(_Themed, QFrame):
     asked_delete = Signal()
 
     def __init__(self, parent=None):
-        QFrame.__init__(self, parent if isinstance(parent, QWidget) else None)
+        QFrame.__init__(self, parent if isinstance(parent, QWidget) else None, Qt.WindowType.Dialog)
         self.setObjectName("evoAcctDeleteDialog")
+        self.setWindowTitle(ACCT_DEL_TITLE)
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 14, 18, 14)
         box.setSpacing(8)
@@ -1620,7 +1630,7 @@ class AccountDeleteDialog(_Themed, QFrame):
 
 def load_view(conn, db_name=None):
     """`panel_account.page()` 那一份（`:123-139`）的壳版：me、账号、备份、同步、先看哪个。"""
-    name = db_name or storage.DB_PATH.name
+    name = db_name or (_db_file(conn).name if conn is not None else storage.DB_PATH.name)
     me = me_view()
     accounts = accounts_rows(conn) if conn is not None else []
     backup = None
@@ -1655,6 +1665,7 @@ class AccountPage(_Themed, QWidget):
     都不会「进来是空的」（`qt_seasons.SeasonsPage` 那一套）。"""
 
     asked_back = Signal()
+    _async_done = Signal(int, bool, object)
 
     def __init__(self, conn, parent=None, defer=False):
         QWidget.__init__(self, parent)
@@ -1662,6 +1673,11 @@ class AccountPage(_Themed, QWidget):
         self._conn = conn
         self._data = {}
         self._loaded = False
+        self._closed = False
+        self._async_seq = 0
+        self._async_callbacks = {}
+        self._async_latest = {}
+        self._async_done.connect(self._on_async_done, Qt.ConnectionType.QueuedConnection)
         shell = QVBoxLayout(self)
         shell.setContentsMargins(0, 0, 0, 0)
         shell.setSpacing(0)
@@ -1758,6 +1774,55 @@ class AccountPage(_Themed, QWidget):
         if not defer:
             self.reload()
 
+    # ---------- 轻量后台异步调度（线程 + 队列信号 + 页面存活守卫）----------
+    def closeEvent(self, event):
+        self._closed = True
+        self._async_callbacks.clear()
+        return QWidget.closeEvent(self, event)
+
+    def _run_async(self, work, on_ok=None, on_err=None, on_finally=None, key=None):
+        """把同步 HTTP / 磁盘操作放到后台守护线程执行，回主线程前校验页面存活。"""
+        self._async_seq += 1
+        token = self._async_seq
+        self._async_callbacks[token] = (key, on_ok, on_err, on_finally)
+        if key is not None:
+            self._async_latest[key] = token
+
+        def _worker():
+            try:
+                res = work()
+                ok = True
+            except Exception as exc:  # noqa: BLE001
+                res = exc
+                ok = False
+            if not shiboken6.isValid(self) or self._closed:
+                return
+            try:
+                self._async_done.emit(token, ok, res)
+            except RuntimeError:
+                return
+
+        worker = threading.Thread(target=_worker, daemon=True)
+        worker.start()
+        return worker
+
+    def _on_async_done(self, token, ok, payload):
+        entry = self._async_callbacks.pop(token, None)
+        if entry is None or not shiboken6.isValid(self) or self._closed:
+            return
+        key, on_ok, on_err, on_finally = entry
+        try:
+            if key is not None and self._async_latest.get(key) != token:
+                return
+            if ok:
+                if callable(on_ok):
+                    on_ok(payload)
+            elif callable(on_err):
+                on_err(payload)
+        finally:
+            if callable(on_finally) and shiboken6.isValid(self) and not self._closed:
+                on_finally()
+
     # ---------- 微信小程序那一块（`_cloud.html` 那四颗，第 118 轮）----------
     def _cloud_db(self):
         """问云端是哪一份库（`qt_cloud` 那几个函数都要）。没连库时让它自己算。
@@ -1780,28 +1845,40 @@ class AccountPage(_Themed, QWidget):
         return getattr(self, "cloud_card", None)
 
     def _cloud_bind(self):
-        """「绑定微信」（`_cloud.html:17` → `POST /cloud/bind`）：领一个码、拿回二维码开那个对话框。
-
-        云端码池里有小程序码就是 PNG（微信扫一扫直接打开小程序），没有就是 Evo 自己画的
-        SVG（要在小程序里点「扫码绑定」扫）。两种都是同步 HTTP（网页那边也是一次 POST）。
-        """
+        """「绑定微信」（`_cloud.html:17` → `POST /cloud/bind`）：后台拉码、解码后启动轮询。"""
         import qt_cloud
 
         db = self._cloud_db()
-        got = qt_cloud.start_bind(db)
-        image = None
-        raw = str(got.get("image") or "")
-        if raw:
-            pix = QPixmap()
-            pix.loadFromData(raw.encode("utf-8"))  # 云端给的本来就是 base64 文本
-            image = pix if not pix.isNull() else None
         box = qt_cloud.open_bind(parent=self.window() if self.window() is not None else self,
                                  view=(self.cloud_card.view() if self.cloud_card is not None else None),
-                                 image=image, svg=str(got.get("svg") or ""), db_path=db)
-        box.feed_bind(got)
-        if not got.get("image") and not got.get("svg"):
-            box.feed_error(got.get("error") or "领不到二维码，过一会儿再试")
+                                 db_path=db)
         box.finished.connect(lambda _r=0: self._cloud_refresh())
+
+        def _fetch():
+            def _on_ok(got):
+                if not shiboken6.isValid(box) or getattr(box, "_closed", False):
+                    return
+                got = got if isinstance(got, dict) else {}
+                box.feed_bind(got)
+                if not got.get("image") and not got.get("svg"):
+                    if not got.get("error"):
+                        box.feed_error("领不到二维码，过一会儿再试")
+                    box.actions["retry"].setVisible(True)
+                    return
+                pix = box.qr.pixmap()
+                if pix is not None and not pix.isNull():
+                    box.start()
+
+            def _on_err(exc):
+                if not shiboken6.isValid(box) or getattr(box, "_closed", False):
+                    return
+                box.feed_error(str(exc) or "领不到二维码，过一会儿再试")
+                box.actions["retry"].setVisible(True)
+
+            self._run_async(lambda: qt_cloud.start_bind(db), on_ok=_on_ok, on_err=_on_err, key="cloud_bind")
+
+        box.asked_retry.connect(_fetch)
+        _fetch()
         return box
 
     def _cloud_sync(self):
@@ -1820,26 +1897,39 @@ class AccountPage(_Themed, QWidget):
         return qt_clips.press_busy(getattr(self.cloud_card, "sync_button", None), qt_cloud.SYNC_BUSY, _run)
 
     def _cloud_unbind(self):
-        """「解绑…」（`_cloud.html:32`）：确认一次 → `POST /cloud/unbind`（云端的数据一起删）。
-
-        ⚠ 第 153 轮：`:107` 解绑框那个 form 带 `data-busy="正在解绑…"` —— busy 包在
-        `confirmed` 那一头（`ok_button.clicked → confirm() → confirmed`，框里那颗才是
-        模板 `:107` 那个 form 的提交按钮）。"""
-        import qt_clips
+        """「解绑…」（`_cloud.html:32`）：确认一次 → 后台解绑，成功后关闭弹窗并刷新。"""
         import qt_cloud
 
         box = qt_cloud.open_unbind(parent=self.window() if self.window() is not None else self)
+        db = self._cloud_db()
 
         def _run():
-            qt_cloud.do_unbind(self._cloud_db())
-            self._cloud_refresh()
+            button = getattr(box, "ok_button", None)
+            saved = button.text() if button is not None and shiboken6.isValid(button) else ""
+            if button is not None and shiboken6.isValid(button):
+                button.setProperty("aria-busy", "true")
+                button.setText(qt_cloud.UNBIND_BUSY)
+                button.setEnabled(False)
 
-        button = getattr(box, "ok_button", None)
-        if button is not None:
-            #: `restore=False`：解绑成功整块卡换掉、框也关了 —— 换回字没意义
-            box.confirmed.connect(lambda: qt_clips.press_busy(button, qt_cloud.UNBIND_BUSY, _run, restore=False))
-        else:
-            box.confirmed.connect(_run)
+            def _restore_btn():
+                if button is not None and shiboken6.isValid(button):
+                    if saved:
+                        button.setText(saved)
+                    button.setEnabled(True)
+                    button.setProperty("aria-busy", "false")
+
+            def _on_ok(res):
+                if res:
+                    if shiboken6.isValid(box):
+                        box.close()
+                    self._cloud_refresh()
+                else:
+                    _restore_btn()
+
+            self._run_async(lambda: qt_cloud.do_unbind(db), on_ok=_on_ok, on_err=lambda _e: _restore_btn(),
+                            key="cloud_unbind")
+
+        box.confirmed.connect(_run)
         return box
 
     def _cloud_answer(self, on):
@@ -1905,32 +1995,65 @@ class AccountPage(_Themed, QWidget):
 
     # ---------- 登录、退出、注销 ----------
     def _send_code(self, email):
-        """:68 发送验证码（`account.send_code`）→ 换到验证码那一半。"""
-        try:
-            account.send_code(email)
-        except account.AccountError as e:
-            self.account.login.code_status.setText(str(e))
-            return str(e)
-        return self.account.show_code(email)
+        """:68 发送验证码（`account.send_code`）→ 后台请求后换到验证码那一半。"""
+        send_btn = self.account.login.send_btn
+        send_btn.setEnabled(False)
+
+        def _on_ok(_res):
+            self.account.show_code(email)
+
+        def _on_err(exc):
+            self.account.login.code_status.setText(str(exc))
+
+        def _on_finally():
+            if shiboken6.isValid(send_btn):
+                send_btn.setEnabled(True)
+
+        return self._run_async(lambda: account.send_code(email), on_ok=_on_ok, on_err=_on_err,
+                               on_finally=_on_finally, key="send_code")
 
     def _login(self, email, code):
         """:77 登录（`account.login`；第一次登录就是注册，建议昵称 = 打得最多的账号）。"""
-        try:
-            me = account.login(email, code, nickname=_nickname_hint(self._data.get("accounts") or []))
-        except account.AccountError as e:
-            self.account.login.code_status.setText(str(e))
-            return str(e)
-        self._reconnect_db()
-        self.reload()
-        return self.set_note(SENT_LOGIN.format(nick=(me or {}).get("nickname") or ""))
+        hint = _nickname_hint(self._data.get("accounts") or [])
+        login_btn = self.account.login.login_btn
+        login_btn.setEnabled(False)
+
+        def _on_ok(me):
+            self._reconnect_db()
+            self.reload()
+            self.set_note(SENT_LOGIN.format(nick=(me or {}).get("nickname") or ""))
+
+        def _on_err(exc):
+            self.account.login.code_status.setText(str(exc))
+
+        def _on_finally():
+            if shiboken6.isValid(login_btn):
+                login_btn.setEnabled(True)
+
+        return self._run_async(lambda: account.login(email, code, nickname=hint), on_ok=_on_ok,
+                               on_err=_on_err, on_finally=_on_finally, key="login")
 
     def _logout(self):
         """:45 退出登录（`account.logout`；云端的备份还在）。"""
-        account.logout()
-        cloud_backup.clear_last()
-        self._reconnect_db()
-        self.reload()
-        return self.set_note(SENT_LOGOUT_FULL)
+        btn = self.account.logout_row.actions.findChild(QPushButton)
+        if btn is not None:
+            btn.setEnabled(False)
+
+        def _on_ok(_res):
+            cloud_backup.clear_last()
+            self._reconnect_db()
+            self.reload()
+            self.set_note(SENT_LOGOUT_FULL)
+
+        def _on_err(exc):
+            self.set_note(str(exc))
+
+        def _on_finally():
+            if btn is not None and shiboken6.isValid(btn):
+                btn.setEnabled(True)
+
+        return self._run_async(account.logout, on_ok=_on_ok, on_err=_on_err,
+                               on_finally=_on_finally, key="logout")
 
     def _reconnect_db(self):
         """⚠ 第 146 轮（PR #297 评审 #1）：登录/退出可能换库（隔离库 `evo_<账户>.db`）——
@@ -1953,15 +2076,27 @@ class AccountPage(_Themed, QWidget):
 
     def _delete_account(self):
         """:394 注销账户（`account.delete_account`：服务器上删账户和所有备份）。"""
-        try:
-            n = account.delete_account()
-        except account.AccountError as e:
-            self.delete_dialog.say(str(e))
-            return str(e)
-        cloud_backup.clear_last()
-        self.delete_dialog.close()
-        self.reload()
-        return self.set_note(SENT_DELETE.format(n=n) if n else SENT_DELETE_0)
+        ok_btn = self.delete_dialog.ok
+        ok_btn.setEnabled(False)
+
+        def _on_ok(n):
+            cloud_backup.clear_last()
+            if shiboken6.isValid(self.delete_dialog):
+                self.delete_dialog.close()
+            self._reconnect_db()
+            self.reload()
+            self.set_note(SENT_DELETE.format(n=n) if n else SENT_DELETE_0)
+
+        def _on_err(exc):
+            if shiboken6.isValid(self.delete_dialog):
+                self.delete_dialog.say(str(exc))
+
+        def _on_finally():
+            if shiboken6.isValid(ok_btn):
+                ok_btn.setEnabled(True)
+
+        return self._run_async(account.delete_account, on_ok=_on_ok, on_err=_on_err,
+                               on_finally=_on_finally, key="delete_account")
 
     # ---------- 昵称、换邮箱、头像 ----------
     def _confirm_nick(self, text):
@@ -1973,13 +2108,20 @@ class AccountPage(_Themed, QWidget):
                                    QMessageBox.StandardButton.Ok)
         if got != QMessageBox.StandardButton.Ok:
             return NICK_ASK_BACK
-        try:
-            me = account.set_nickname(text)
-        except account.AccountError as e:
-            self.account.nick_row.set_status(str(e))
-            return str(e)
-        self.reload()
-        return self.set_note(SENT_NICK.format(nick=(me or {}).get("nickname") or text))
+        save_btn = self.account.nick_save
+        save_btn.setEnabled(False)
+
+        def _on_ok(me):
+            self.reload()
+            self.set_note(SENT_NICK.format(nick=(me or {}).get("nickname") or text))
+
+        def _on_err(exc):
+            self.account.nick_row.set_status(str(exc))
+            if shiboken6.isValid(save_btn):
+                self.account._nick_changed(self.account.nick.text())
+
+        return self._run_async(lambda: account.set_nickname(text), on_ok=_on_ok, on_err=_on_err,
+                               key="set_nickname")
 
     def _open_email_dialog(self):
         self.email_dialog.set_me(self._data.get("me"))
@@ -1992,24 +2134,43 @@ class AccountPage(_Themed, QWidget):
 
     def _email_code(self, email):
         """:352 换邮箱第一步（`account.email_code`）。"""
-        try:
-            account.email_code(email)
-        except account.AccountError as e:
-            self.email_dialog.status.setText(str(e))
-            return str(e)
-        self.email_dialog.show_code(True)
-        return self.email_dialog.code_row.isVisible()
+        send_btn = self.email_dialog.send_btn
+        send_btn.setEnabled(False)
+
+        def _on_ok(_res):
+            if shiboken6.isValid(self.email_dialog):
+                self.email_dialog.show_code(True)
+                self.email_dialog._changed()
+
+        def _on_err(exc):
+            if shiboken6.isValid(self.email_dialog):
+                self.email_dialog.status.setText(str(exc))
+
+        def _on_finally():
+            if shiboken6.isValid(send_btn):
+                send_btn.setEnabled(True)
+
+        return self._run_async(lambda: account.email_code(email), on_ok=_on_ok, on_err=_on_err,
+                               on_finally=_on_finally, key="email_code")
 
     def _change_email(self, email, code):
         """:361 确定（`account.change_email`）。"""
-        try:
-            me = account.change_email(email, code)
-        except account.AccountError as e:
-            self.email_dialog.status.setText(str(e))
-            return str(e)
-        self.email_dialog.close()
-        self.reload()
-        return self.set_note(SENT_EMAIL.format(masked=(me or {}).get("masked") or ""))
+        ok_btn = self.email_dialog.ok
+        ok_btn.setEnabled(False)
+
+        def _on_ok(me):
+            if shiboken6.isValid(self.email_dialog):
+                self.email_dialog.close()
+            self.reload()
+            self.set_note(SENT_EMAIL.format(masked=(me or {}).get("masked") or ""))
+
+        def _on_err(exc):
+            if shiboken6.isValid(self.email_dialog):
+                self.email_dialog.status.setText(str(exc))
+                self.email_dialog._changed()
+
+        return self._run_async(lambda: account.change_email(email, code), on_ok=_on_ok, on_err=_on_err,
+                               key="change_email")
 
     def _open_avatar_dialog(self):
         return self.avatar_dialog()
@@ -2027,6 +2188,15 @@ class AccountPage(_Themed, QWidget):
         dialog.show()
         return dialog
 
+    def _sync_me_avatar(self, choice):
+        """头像落盘后同步刷新内存中的 _data['me']，让主页与弹窗预览即时一致。"""
+        fresh = me_view()
+        me = fresh if fresh is not None else self._data.get("me")
+        if isinstance(me, dict):
+            avatar = dict(me.get("avatar") or {})
+            avatar.update(choice)
+            self._data["me"] = {**me, "avatar": avatar}
+
     def _set_avatar(self, kind, value=None):
         """:305-328 点一个就换好（`panel_account.set_avatar` 那一支：写 settings.json）。"""
         now = dict(panel_account.avatar_choice())
@@ -2038,8 +2208,9 @@ class AccountPage(_Themed, QWidget):
             return self._set_avatar_photo(value)
         now.update(kind=kind, value=value)
         app_settings.set_value(panel_account.AVATAR_KEY, now)
+        self._sync_me_avatar(now)
         self.set_data(self._data)
-        if self._av_dialog is not None:
+        if getattr(self, "_av_dialog", None) is not None and shiboken6.isValid(self._av_dialog):
             self._av_dialog.set_me(self._data.get("me"))
         return SENT_AVATAR
 
@@ -2067,10 +2238,11 @@ class AccountPage(_Themed, QWidget):
         target = _photo_path(self._conn)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(png.tobytes())
-        app_settings.set_value(panel_account.AVATAR_KEY,
-                               {**panel_account.avatar_choice(), "kind": "photo", "value": None})
+        choice = {**panel_account.avatar_choice(), "kind": "photo", "value": None}
+        app_settings.set_value(panel_account.AVATAR_KEY, choice)
+        self._sync_me_avatar(choice)
         self.set_data(self._data)
-        if self._av_dialog is not None:
+        if getattr(self, "_av_dialog", None) is not None and shiboken6.isValid(self._av_dialog):
             self._av_dialog.set_me(self._data.get("me"))
         return SENT_AVATAR
 
@@ -2079,29 +2251,41 @@ class AccountPage(_Themed, QWidget):
         now = dict(panel_account.avatar_choice())
         now["color"] = color if color in dict(COLORS) else "red"
         app_settings.set_value(panel_account.AVATAR_KEY, now)
+        self._sync_me_avatar(now)
         self.set_data(self._data)
-        if self._av_dialog is not None:
+        if getattr(self, "_av_dialog", None) is not None and shiboken6.isValid(self._av_dialog):
             self._av_dialog.set_me(self._data.get("me"))
         return now["color"]
 
     # ---------- 云备份、恢复 ----------
     def _backup_now(self):
         """:97 立即备份（`cloud_backup.backup_now(force=True)`）。"""
-        try:
-            result = cloud_backup.backup_now(force=True)
-        except account.AccountError as e:
-            self.backup_card.last_row.set_status(str(e))
-            return str(e)
-        except Exception as e:  # noqa: BLE001  打包、读数据库出的错
-            self.backup_card.last_row.set_status(f"没备份上（{e}）")
-            return str(e)
-        if result is None:
-            return self.set_note("还没登录")
-        self.reload()
-        return self.set_note(SENT_BACKUP.format(matches=result.get("matches"), size=size_text(result.get("size"))))
+        btn = self.backup_card.last_row.actions.findChild(QPushButton)
+        if btn is not None:
+            btn.setEnabled(False)
+
+        def _on_ok(result):
+            if result is None:
+                self.set_note("还没登录")
+                return
+            self.reload()
+            self.set_note(SENT_BACKUP.format(matches=result.get("matches"), size=size_text(result.get("size"))))
+
+        def _on_err(exc):
+            if isinstance(exc, account.AccountError):
+                self.backup_card.last_row.set_status(str(exc))
+            else:
+                self.backup_card.last_row.set_status(f"没备份上（{exc}）")
+
+        def _on_finally():
+            if btn is not None and shiboken6.isValid(btn):
+                btn.setEnabled(True)
+
+        return self._run_async(lambda: cloud_backup.backup_now(force=True), on_ok=_on_ok,
+                               on_err=_on_err, on_finally=_on_finally, key="backup_now")
 
     def _open_restore(self):
-        """:104 从云端恢复…：弹窗、状态「正在问云端…」、然后拉列表。"""
+        """:104 从云端恢复…：弹窗、状态「正在问云端…」、然后后台拉列表。"""
         dialog = self.restore_dialog
         dialog.set_totals(self._data.get("total") or 0)
         dialog.say(RESTORE_STATUS)
@@ -2111,18 +2295,23 @@ class AccountPage(_Themed, QWidget):
         return dialog
 
     def _list_backups(self):
-        """`:343-349` backups：`cloud_backup.list_backups()`（要联网，问不到就写状态）。"""
+        """`:343-349` backups：`cloud_backup.list_backups()`（后台联网，问不到就写状态）。"""
         dialog = self.restore_dialog
-        try:
-            items = cloud_backup.list_backups()
-        except account.AccountError as e:
-            dialog.say(str(e))
-            return []
-        except Exception:  # noqa: BLE001  连不上：Evo 没有回答
-            dialog.say("Evo 没有回答")
-            return []
-        dialog.set_backups(items)
-        return items
+
+        def _on_ok(items):
+            if shiboken6.isValid(dialog):
+                dialog.set_backups(items)
+
+        def _on_err(exc):
+            if not shiboken6.isValid(dialog):
+                return
+            if isinstance(exc, account.AccountError):
+                dialog.say(str(exc))
+            else:
+                dialog.say("Evo 没有回答")
+
+        return self._run_async(cloud_backup.list_backups, on_ok=_on_ok, on_err=_on_err,
+                               key="list_backups")
 
     def _restore(self, device, day, way):
         """`:355-390` restore / merge：整份换成这份之前再确认一句（JS :627）。"""
@@ -2134,25 +2323,37 @@ class AccountPage(_Themed, QWidget):
             if got != QMessageBox.StandardButton.Ok:
                 return ""
         self.restore_dialog.say("正在下载、核对、合并…" if way == "merge" else "正在下载、核对、恢复…")
-        try:
-            done = (cloud_backup.merge(device, day) if way == "merge" else cloud_backup.restore(device, day))
-        except account.AccountError as e:
-            self.restore_dialog.say(str(e))
-            return str(e)
-        except Exception as e:  # noqa: BLE001
-            self.restore_dialog.say(f"没恢复成（{e}）" if way != "merge" else f"没合并成（{e}）")
-            return str(e)
-        self.restore_dialog.close()
-        self.reload()
-        if way == "merge":
-            also = "".join(f"、{n} {what}" for n, what in ((done.get("lobby"), "次大厅段位"),
-                                                           (done.get("seasons"), "条赛季数据"),
-                                                           (done.get("packs"), "次开箱记录")) if n)
-            if done.get("matches") or also:
-                return self.set_note(f"已合并：加进来 {done.get('matches') or 0} 局{also}；这台电脑原来有的没动")
-            return self.set_note("这份备份里的记录这台电脑都有了，没有要加的")
-        return self.set_note(f"已从云端恢复 {done.get('matches') or 0} 局。"
-                             f"这台电脑原来的数据库另存在 {done.get('saved') or ''}")
+        self.restore_dialog.ready(False)
+
+        def _work():
+            return cloud_backup.merge(device, day) if way == "merge" else cloud_backup.restore(device, day)
+
+        def _on_ok(done):
+            if shiboken6.isValid(self.restore_dialog):
+                self.restore_dialog.close()
+            self.reload()
+            if way == "merge":
+                also = "".join(f"、{n} {what}" for n, what in ((done.get("lobby"), "次大厅段位"),
+                                                               (done.get("seasons"), "条赛季数据"),
+                                                               (done.get("packs"), "次开箱记录")) if n)
+                if done.get("matches") or also:
+                    self.set_note(f"已合并：加进来 {done.get('matches') or 0} 局{also}；这台电脑原来有的没动")
+                    return
+                self.set_note("这份备份里的记录这台电脑都有了，没有要加的")
+                return
+            self.set_note(f"已从云端恢复 {done.get('matches') or 0} 局。"
+                          f"这台电脑原来的数据库另存在 {done.get('saved') or ''}")
+
+        def _on_err(exc):
+            if not shiboken6.isValid(self.restore_dialog):
+                return
+            if isinstance(exc, account.AccountError):
+                self.restore_dialog.say(str(exc))
+            else:
+                self.restore_dialog.say(f"没恢复成（{exc}）" if way != "merge" else f"没合并成（{exc}）")
+            self.restore_dialog.ready(bool(self.restore_dialog.picked()))
+
+        return self._run_async(_work, on_ok=_on_ok, on_err=_on_err, key="restore")
 
     # ---------- 手机同步 ----------
     def _toggle_sync(self, enabled):
@@ -2247,7 +2448,7 @@ class AccountPage(_Themed, QWidget):
         rows, counts = storage.delete_account(self._conn, target["id"], pack_receipts=receipts)
         panel_common.set_account_display_name(target["id"], None)
         try:
-            panel_packs.retire_pity_base(storage.DB_PATH.name, target["id"], everyone)
+            panel_packs.retire_pity_base(_db_file(self._conn).name, target["id"], everyone)
             panel_packs.discard_receipts(self._conn, receipts)
         except Exception:  # noqa: BLE001  开箱那两样删不成不拦着
             pass
@@ -2261,7 +2462,7 @@ class AccountPage(_Themed, QWidget):
 
     def _set_default_view(self, choice):
         """`:220-235` + `panel_account.default_view` :395-409：改了就存（按库名分开存）。"""
-        db = storage.DB_PATH.name
+        db = _db_file(self._conn).name
         everything = app_settings.get(cloud_backup.DEFAULT_VIEW_KEY, {})
         everything = dict(everything) if isinstance(everything, dict) else {}
         if choice == "recent":
@@ -2303,8 +2504,9 @@ class AvatarDialog(_Themed, QFrame):
     picked_color = Signal(str)
 
     def __init__(self, parent=None):
-        QFrame.__init__(self, parent if isinstance(parent, QWidget) else None)
+        QFrame.__init__(self, parent if isinstance(parent, QWidget) else None, Qt.WindowType.Dialog)
         self.setObjectName("evoAvatarDialog")
+        self.setWindowTitle(AV_TITLE)
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 14, 18, 14)
         box.setSpacing(10)
@@ -2366,10 +2568,14 @@ class AvatarDialog(_Themed, QFrame):
         grid = QVBoxLayout(grid_host)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(12)
-        grid.addWidget(self._section(AV_SEC_LETTER))
-        self.legends_box = self._section(AV_SEC_LEGEND)
+        self.letter_box, self.letter_btn = self._letter_section()
+        grid.addWidget(self.letter_box)
+        self.legends_box, self.legend_buttons = self._option_section(
+            AV_SEC_LEGEND, "legend", panel_account.LEGENDS, cols=5)
         grid.addWidget(self.legends_box)
-        grid.addWidget(self._section(AV_SEC_RANK))
+        self.ranks_box, self.rank_buttons = self._option_section(
+            AV_SEC_RANK, "rank", RANKS, cols=4)
+        grid.addWidget(self.ranks_box)
         grid.addLayout(self._photo_section())
         grid.addStretch(1)
         scroll.setWidget(grid_host)
@@ -2393,6 +2599,38 @@ class AvatarDialog(_Themed, QFrame):
         label.setObjectName("evoAvatarSection")
         box.addWidget(label)
         return host
+
+    def _letter_section(self):
+        host = self._section(AV_SEC_LETTER)
+        btn = QPushButton("玩")
+        btn.setCheckable(True)
+        btn.setFixedSize(44, 44)
+        btn.setAccessibleName(AV_ARIA_LETTER)
+        btn.setToolTip(AV_ARIA_LETTER)
+        btn.clicked.connect(lambda: self.picked.emit("letter", None))
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(btn)
+        row.addStretch(1)
+        host.layout().addLayout(row)
+        return host, btn
+
+    def _option_section(self, title, kind, items, cols=5):
+        host = self._section(title)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(6)
+        buttons = []
+        for idx, (key, label) in enumerate(items or []):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setAccessibleName(label)
+            btn.setToolTip(label)
+            btn.clicked.connect(lambda _c=False, k=kind, v=key: self.picked.emit(k, v))
+            grid.addWidget(btn, idx // cols, idx % cols)
+            buttons.append((key, btn))
+        host.layout().addLayout(grid)
+        return host, buttons
 
     def _photo_section(self):
         box = QVBoxLayout()
@@ -2431,7 +2669,15 @@ class AvatarDialog(_Themed, QFrame):
         old.deleteLater()
         head.insertWidget(0, self.preview)
         kind = ((me or {}).get("avatar") or {}).get("kind") or "letter"
+        value = ((me or {}).get("avatar") or {}).get("value")
         color = ((me or {}).get("avatar") or {}).get("color") or "red"
+        initial = (me or {}).get("initial") or ((me or {}).get("nickname") or "玩")[0]
+        self.letter_btn.setText(initial)
+        self.letter_btn.setChecked(kind == "letter")
+        for key, btn in self.legend_buttons:
+            btn.setChecked(kind == "legend" and value == key)
+        for key, btn in self.rank_buttons:
+            btn.setChecked(kind == "rank" and value == key)
         self.colors_box.setVisible(kind in ("letter", "legend"))  # `:293` 只对默认、传奇
         self.hint.setVisible(kind in ("rank", "photo"))  # `:298` 反过来
         for key, swatch in self.swatches:

@@ -686,7 +686,7 @@ class WarningIcon(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         step = float(self.width()) / 24.0
         painter.drawPolygon(polygon([(12, 3), (22, 20), (2, 20), (12, 3)], self.width()))
-        painter.drawLine(_pt(12, 10), _pt(12, 15))  # 感叹号那一竖
+        painter.drawLine(_pt(12 * step, 10 * step), _pt(12 * step, 15 * step))  # 感叹号那一竖
         painter.drawEllipse(QRectF(11.2 * step, 16.6 * step, 1.6 * step, 1.6 * step))  # 下面那个点
         painter.end()
 

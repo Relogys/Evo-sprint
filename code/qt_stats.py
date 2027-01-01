@@ -32,7 +32,7 @@ import panel_charts
 import panel_stats
 import radar
 import storage
-from panel_ranges import MODES, UNKNOWN_MAP_FILTER, mode_scope, range_label, range_scope, ranges_now
+from panel_ranges import MODES, UNKNOWN_MAP_FILTER, mode_scope, range_label, range_pick, range_scope, ranges_now
 from post_match import in_stats
 from qt_filters import FilterSeg
 from qt_overview import RadarCard, RangePick, StackedBar, _Themed
@@ -762,6 +762,7 @@ class StatsPage(_Themed, QWidget):
             range_box.addWidget(btn, 0)
         range_row.addLayout(range_box, 0)
         self.range_pick = RangePick()
+        self.range_pick.set_pick(range_pick(self._range, ()), self._range)
         self.range_pick.picked.connect(lambda first, last: self.pick_custom(first, last))
         range_row.addWidget(self.range_pick, 0)
         self.summary = QLabel("")
@@ -1117,6 +1118,7 @@ class StatsPage(_Themed, QWidget):
             view.set_data(data)
         if open_part is not None:
             self.stack.setCurrentWidget(self.parts[open_part])
+        self.range_pick.set_pick(range_pick(self._range, data.get("rows") or ()), self._range)
         self.apply_theme()
 
     # ---------- 范围和模式 ----------
@@ -1141,8 +1143,13 @@ class StatsPage(_Themed, QWidget):
         from panel_ranges import custom_key
 
         self._range = custom_key(datetime.strptime(first, "%Y-%m-%d"), datetime.strptime(last, "%Y-%m-%d"))
+        # 互斥按钮组需临时关闭 exclusive 才能全部取消选中
+        self._group.setExclusive(False)
         for btn in self.range_btns.values():
             btn.setChecked(False)
+            btn.setAccessibleDescription("")
+        self._group.setExclusive(True)
+        self.range_pick.set_pick(range_pick(self._range, (self._data or {}).get("rows") or ()), self._range)
         self.reload()
 
     def _mode_picked(self, key):
@@ -1164,11 +1171,14 @@ class StatsPage(_Themed, QWidget):
         self.summary.setStyleSheet(f"color: {colors['muted']};")
         self.range_empty.setStyleSheet(f"color: {colors['muted']}; background: {colors['card']}; "
                                        f"border: 1px solid {colors['border']}; border-radius: 10px; padding: 32px;")
-        self._kd_section.apply_theme()
-        self.radar.apply_theme()
-        self.maps.apply_theme()
-        for card in self.cards.values():
-            card.apply_theme()
+        self._banner.set_theme(self._theme)
+        self._kd_section.set_theme(self._theme)
+        self.radar.set_theme(self._theme)
+        self.maps.set_theme(self._theme)
+        for card in self.grid_cards.values():
+            card.set_theme(self._theme)
+        for view in self.parts.values():
+            view.set_theme(self._theme)
 # ---------- 四张完整表格（_stats_weapons / _mates / _legends / _combos 那四个 *_table 宏） ----------
 
 
@@ -1530,6 +1540,7 @@ class PartPage(_Themed, QFrame):
         self.meta.setStyleSheet(f"color: {colors['muted']};")
         self.note.setStyleSheet(f"color: {colors['muted']};")
         self.empty.setStyleSheet(f"color: {colors['muted']};")
+        self.curve.set_theme(self._theme)
 
 
 # ---------- 大图：和队友一起的 RP 走势（_curves.html 的 curve_card） ----------
@@ -1981,6 +1992,10 @@ class StatsRoot(_Themed, QWidget):
 
     def tab(self):
         return self.mine.tab()
+
+    def apply_theme(self):
+        for page in (self.mine, self.all, self.seasons):
+            page.set_theme(self._theme)
 
 
 __all__ = ["PEEK_ROWS", "STATS_PARTS", "PART_TITLES", "collect", "panel_stats_map_table", "peek",

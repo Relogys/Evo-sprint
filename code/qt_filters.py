@@ -119,6 +119,9 @@ class FilterSeg(_Themed, QWidget):
         return None
 
 
+_KEEP = object()
+
+
 class FilterPick(_Themed, QFrame):
     """下拉框那两项（`.filter`）。
 
@@ -153,11 +156,11 @@ class FilterPick(_Themed, QFrame):
         self._all = all_label
         self.set_items([], None)
 
-    def set_items(self, items, value=None):
+    def set_items(self, items, value=_KEEP):
         """换选项（[(键, 显示), …]），选中的是 `value`。
         第一项永远是「全部」（值是 None——以前地图那个下拉第一项塞的是「地图未知」的键，
         结果一打开就只筛地图未知的局，2026-12-18 第 9 轮改的）；「地图未知」是列表里的一项，由调的人给。"""
-        wanted = value if value is not None else self.combo.currentData()
+        wanted = self.combo.currentData() if value is _KEEP else value
         self.combo.blockSignals(True)
         self.combo.clear()
         self.combo.addItem(self._all, None)

@@ -1106,6 +1106,147 @@ def spin_lifecycle_checks(page, checks):
     app.processEvents()
 
 
+def regression_hardening_checks(conn, page, root, checks):
+    """回归覆盖：日期默认区间、互斥按钮组取消、主题透传、表格防覆写与零控件泄漏、警告图标缩放。"""
+    from PySide6.QtCore import QPoint, Qt  # noqa: PLC0415
+    from PySide6.QtGui import QColor, QPainter, QPixmap  # noqa: PLC0415
+    from PySide6.QtWidgets import QWidget  # noqa: PLC0415
+    import qt_overview  # noqa: PLC0415
+    import qt_stats_small  # noqa: PLC0415
+
+    # 1. RangePick 初始化调用 set_pick 后不再默认 2000-01-01
+    fresh = qt_stats.StatsPage(conn, parent=None, defer=True)
+    dlg = qt_overview.RangePickDialog(fresh.range_pick._pick, fresh)
+    first_day, last_day = dlg.dates()
+    checks["RangePick 初始化默认日期非 2000-01-01"] = (
+        bool(fresh.range_pick._pick.get("from"))
+        and first_day != "2000-01-01"
+        and last_day != "2000-01-01"
+    )
+    dlg.deleteLater()
+
+    # 2. pick_custom 临时关 exclusive 后互斥按钮组可全部取消选中
+    fresh.pick_range("season")
+    fresh.pick_custom("2026-11-01", "2026-11-10")
+    checks["pick_custom 后全部互斥范围按钮取消选中"] = (
+        not any(btn.isChecked() for btn in fresh.range_btns.values())
+        and fresh._group.exclusive()
+    )
+    fresh.deleteLater()
+
+    # 3. StatsRoot / StatsPage apply_theme 向下透传子 Tab 与全部网格表格卡
+    root.set_theme("light")
+    app.processEvents()
+    checks["StatsRoot 主题透传至三个子 Tab"] = (
+        root.mine._theme == "light"
+        and root.all._theme == "light"
+        and root.seasons._theme == "light"
+    )
+    checks["StatsPage 主题透传至全部网格卡片与完整表格页"] = (
+        all(card._theme == "light" for card in root.mine.grid_cards.values())
+        and all(view._theme == "light" for view in root.mine.parts.values())
+    )
+    # 直接调用 apply_theme（例如 set_data 后）同样透传
+    root._theme = "dark"
+    root.apply_theme()
+    app.processEvents()
+    checks["StatsRoot.apply_theme 直接调用透传至子 Tab 与表格卡"] = (
+        root.mine._theme == "dark"
+        and root.all._theme == "dark"
+        and root.seasons._theme == "dark"
+        and all(card._theme == "dark" for card in root.mine.grid_cards.values())
+    )
+
+    # 4. ComboCard 连续刷新不覆写首行（参照行在行 1，数据行从行 3 起不重叠）
+    combos_data = [
+        {"legends": [{"name": "恶灵", "icon": "wr"}, {"name": "寻血猎犬", "icon": "bh"}],
+         "games": 10, "pick_rate": "50%", "avg_place": "2.1"},
+        {"legends": [{"name": "探路者", "icon": "pf"}, {"name": "直布罗陀", "icon": "gb"}],
+         "games": 6, "pick_rate": "30%", "avg_place": "3.2"},
+    ]
+    combo_all = {"games": 20, "avg_place": "2.8"}
+    combo_card = qt_stats_tables.ComboCard(combos=combos_data, combo_all=combo_all, min_games=2, peek=8, mode="table")
+    for _ in range(3):
+        combo_card.set_data(combos_data, combo_all, 2, 8, mode="table")
+        app.processEvents()
+    full_grid = combo_card.full_head
+    row_positions = []
+    for widgets, _line in full_grid._rows:
+        first_widget = next(iter(widgets.values()))
+        idx = full_grid.indexOf(first_widget)
+        r, _c, _rs, _cs = full_grid.getItemPosition(idx)
+        row_positions.append(r)
+    checks["ComboCard 参照行与数据行网格行号不重叠且顺序递增"] = (
+        len(row_positions) == 3
+        and row_positions == [1, 3, 5]
+        and full_grid.itemAtPosition(1, 0).widget().objectName() == "evoRefLabel"
+    )
+    combo_card.deleteLater()
+
+    # 5. MateCard / LegendCard 连续刷新及清空空态不残留旧控件
+    mates_data = [
+        {"name": "队友A", "games": 8, "avg_place": "2.5", "rp_steps": [{"total": i * 10} for i in range(6)]},
+        {"name": "队友B", "games": 4, "avg_place": "3.1", "rp_steps": [{"total": i * 5} for i in range(3)]},
+    ]
+    mate_card = qt_stats_tables.MateCard(mates=mates_data, everyone={"avg_place": "2.9"}, min_games=2, min_curve=5, peek=8)
+    for _ in range(3):
+        mate_card.set_data(mates_data, {"avg_place": "2.9"}, 2, 5, 8)
+        app.processEvents()
+    checks["MateCard 连续刷新不泄漏旧 MateRow 控件"] = (
+        len(mate_card.rows_box.findChildren(qt_stats_tables.MateRow)) == 2
+    )
+    mate_card.set_data([], {"avg_place": "2.9"}, 2, 5, 8)
+    app.processEvents()
+    checks["MateCard 清空后无残留 MateRow 且显示空态"] = (
+        len(mate_card.rows_box.findChildren(qt_stats_tables.MateRow)) == 0
+        and not mate_card.empty.isHidden()
+    )
+    mate_card.deleteLater()
+
+    from PySide6.QtCore import QCoreApplication, QEvent  # noqa: PLC0415
+    from shiboken6 import isValid  # noqa: PLC0415
+
+    buck = [("p1", "冠军", "冠军"), ("p2", "第 2–3", "第 2–3 名")]
+    leg_data = [
+        {"name": "恶灵", "icon": "wr", "games": 12, "spread": "冠军 3 局", "segments": [("p1", 25.0)],
+         "win_rate": "25%", "top5": "60%", "avg_place": "2.3", "avg_kills": "2.8", "avg_damage": "900",
+         "avg_rp": "+35", "rp_class": "good"},
+    ]
+    every = {"games": 12, "win_rate": "25%", "top5": "60%", "avg_place": "2.3",
+             "avg_kills": "2.8", "avg_damage": "900", "avg_rp": "+35", "rp_class": "good"}
+    leg_card = qt_stats_tables.LegendCard(legends=leg_data, everyone=every, buckets=buck, no_legend=0, peek=8, mode="table")
+    old_full_row = leg_card.full_rows[0]["row"]
+    old_ref_row = leg_card.ref_row["row"]
+    leg_card.set_data(leg_data, every, buck, 0, 8, mode="table")
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    checks["LegendCard 刷新后旧 RowFrame 与参照行已 deleteLater 销毁"] = (
+        not isValid(old_full_row) and not isValid(old_ref_row)
+    )
+    leg_card.set_data([], None, buck, 0, 8, mode="table")
+    app.processEvents()
+    checks["LegendCard 清空后无残留 RowFrame 且显示空态"] = (
+        len(leg_card.findChildren(qt_stats_tables.RowFrame)) == 0
+        and not leg_card.empty.isHidden()
+    )
+    leg_card.deleteLater()
+
+    # 6. WarningIcon 竖线按 step 缩放居中（size=48 时 step=2，竖线在 x=24 y=20..30）
+    wi = qt_stats_small.WarningIcon(size=48, color="#e0c07a")
+    pm = QPixmap(wi.size())
+    pm.fill(Qt.GlobalColor.transparent)
+    pp = QPainter(pm)
+    wi.render(pp, QPoint(0, 0), wi.rect(), QWidget.RenderFlag(0))
+    pp.end()
+    wimg = pm.toImage()
+    gold = QColor("#E0C07A").rgb()
+    center_hits = sum(1 for y in range(20, 31) if wimg.pixelColor(24, y).rgb() == gold)
+    off_hits = sum(1 for y in range(10, 16) if wimg.pixelColor(12, y).rgb() == gold)
+    checks["WarningIcon 竖线按 step 缩放居中绘制"] = center_hits >= 9 and off_hits == 0
+    wi.deleteLater()
+    app.processEvents()
+
+
 def main():
     checks = {}
     db = _TEMP / "qt-stats-main.db"
@@ -1136,6 +1277,7 @@ def main():
     root.show()
     app.processEvents()
     everyone_checks(root, checks)
+    regression_hardening_checks(conn, page, root, checks)
     root.deleteLater()
     page.deleteLater()
     ok = report(checks)

@@ -598,8 +598,10 @@ class LegendCard(_Themed2):
         # 完整表格那 9 列（同样是 dict，row 才是控件）
         for one in self.full_rows:
             one["row"].setParent(None)
+            one["row"].deleteLater()
         if self.ref_row:
             self.ref_row["row"].setParent(None)
+            self.ref_row["row"].deleteLater()
         self.ref_row = None
         self.full_rows = []
         if full.get("ref"):
@@ -983,12 +985,12 @@ class ComboCard(_Themed2):
         self.rows = []
         for one in got["rows"]:
             self.rows.append(self._build_row(one, False))
-        self.full_rows = []
-        for one in full["rows"]:
-            self.full_rows.append(self._build_row(one, True))
         self.ref_row = None
         if full.get("ref"):
             self.ref_row = self._build_ref_row(full["ref"])
+        self.full_rows = []
+        for one in full["rows"]:
+            self.full_rows.append(self._build_row(one, True))
         self.empty.setText(got["empty"])
         self.empty.setVisible(bool(got["empty"]))
         self.foot.setText(got["foot"])
@@ -1011,11 +1013,7 @@ class ComboCard(_Themed2):
         return {"row": None, "cells": cells, "grid": grid}
 
     def _build_ref_row(self, one):
-        """「所有组合 参照」那一行：第一格是两个标签并排（QFrame 套一层），其余三格数字。
-
-        ⚠ 参照行要排在**表头下面第一行**，所以先把 `row` 拨回 1，加完再往后让一格。
-        """
-        self.full_head.row = 1
+        """「所有组合 参照」那一行：第一格是两个标签并排（QFrame 套一层），其余三格数字。"""
         label = QFrame(self.full_page)
         label.setObjectName("evoRefLabel")
         box = QHBoxLayout(label)
@@ -1029,7 +1027,6 @@ class ComboCard(_Themed2):
         box.addWidget(sub, 0)
         self.full_head.add_row({"label": label, "games": self._num(one["games"]),
                                 "rate": self._num(one["pick_rate"]), "place": self._num(one["avg_place"])})
-        self.full_head.row += 1
         return {"row": None, "text": text}
 
     def _num(self, text):
@@ -1244,6 +1241,9 @@ class MateCard(_Themed2):
         self.head.set_head(got["title"])
         self.set_mode(mode if mode is not None else "card")
         self.columns.clear_rows()
+        for old in self.rows:
+            old.setParent(None)
+            old.deleteLater()
         self.rows = []
         for one in got["rows"]:
             row = MateRow(self.rows_box, one)

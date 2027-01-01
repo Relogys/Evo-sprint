@@ -289,10 +289,37 @@ def query_checks():
     return out
 
 
+def _wait_feedback_idle(page, timeout=1.0):
+    import threading
+    import time
+
+    deadline = time.monotonic() + timeout
+    names = {"evo-feedback", "evo-feedback-submit", "evo-feedback-delete"}
+    idle_ticks = 0
+    while time.monotonic() < deadline:
+        app.processEvents()
+        busy = (page._loading or page._submitting or bool(page._deleting)
+                or any(t.name in names and t.is_alive() for t in threading.enumerate()))
+        if not busy:
+            idle_ticks += 1
+            if idle_ticks >= 3:
+                break
+        else:
+            idle_ticks = 0
+        time.sleep(0.005)
+    for _ in range(3):
+        app.processEvents()
+
+
 # ---------- ④ 页面 ----------
 def page_checks():
+    import send_logs
+
     out = {}
-    with Fake() as fake:
+    real_send_logs = send_logs.send
+    send_logs.send = lambda note: {"ok": True, "code": "AB2CD3"}
+    try:
+      with Fake() as fake:
         page = F.FeedbackPage(data=fake.view())
         page.resize(1200, 900)
         page.show()
@@ -316,13 +343,9 @@ def page_checks():
         page.rerender()
         out["搜不到给空态"] = page.state.isHidden() is False
         out["空态是找不到"] = page.state_title.text() == F.NO_MATCH[0]
-        # 空态那个按钮：有帖子时是「发反馈」（开弹窗），一条反馈都没有时也是开弹窗
+        # 筛空态那个按钮是「看全部」：应调 _clear_filter 清筛选而非开弹窗
         page.state_action()
-        out["空态按钮开弹窗"] = page.dialog.isHidden() is False
-        page.close_dialog()
-        page.bar.set_view({"sort": "hot", "kind": "", "status": "", "q": ""})
-        page.rerender()
-        out["清筛选回 3 张"] = page.shown() == 3
+        out["筛空态点看全部清筛选不开弹窗"] = page.shown() == 3 and page.dialog.isHidden() is True
         # 顶
         got = page._vote(12, True)
         out["顶了调了 vote"] = fake.calls and fake.calls[-1][:2] == ("vote", 12)
@@ -339,6 +362,7 @@ def page_checks():
         out["字数写了"] = " / 40" in page.dialog.counts.text()
         out["相似找到"] = page.dialog.similar_title.isHidden() is False
         payload = page.dialog.send()
+        _wait_feedback_idle(page)
         out["发布调了 create"] = fake.calls[-1][0] == "create"
         out["payload 类型对"] = payload["kind"] == "idea"
         # ⚠ 第 109 轮：`submit.clicked.connect(self.send)` —— `clicked` 把 `checked=False`
@@ -349,6 +373,7 @@ def page_checks():
         got = {}
         page.dialog.submitted.connect(lambda one: got.__setitem__("sub", one))
         page.dialog.submit.click()
+        _wait_feedback_idle(page)
         out["**按**发布：日志跟着发"] = got.get("sub", {}).get("log") is True
         page.dialog.fill("bug", "不带日志", "内容内容")
         # 「再试一次」那一颗（retry 那一页）：那一页写的是「日志没发出去，可以不带日志先发，
@@ -359,6 +384,7 @@ def page_checks():
         if again is not None:
             got.clear()
             again.click()
+            _wait_feedback_idle(page)
             out["**按**再试一次：日志跟着发"] = got.get("sub", {}).get("log") is True
         out["发完关掉弹窗"] = page.dialog.isHidden() is True
         out["发完写进 mine"] = 99 in page._mine
@@ -368,6 +394,7 @@ def page_checks():
         out["标题太短报红"] = page.dialog.title_err.text() != ""
         page.dialog.fill("bug", "abcd", "内容")
         page.dialog.send()
+        _wait_feedback_idle(page)
         out["够了红字清了"] = page.dialog.title_err.text() == ""
         page.dialog.fill("bug", "标题", "内容", "12")
         page.dialog.send()
@@ -383,6 +410,7 @@ def page_checks():
         out["关掉弹窗"] = page.dialog.isHidden() is True
         # 删除
         page._delete(7)
+        _wait_feedback_idle(page)
         out["删掉剩 2 张"] = page.shown() == 2
         out["删调了 delete"] = ("delete", 7) in fake.calls
         # 没读到
@@ -397,7 +425,10 @@ def page_checks():
             out["错误态正文提网络"] = "有的网络连不上它" in broke.state_text.text()
             out["按钮是再试一次"] = broke.state_btn.text() == "再试一次"
             broke.reload(force=True)
-            out["再试一次调了 view"] = True
+            _wait_feedback_idle(broke)
+            out["再试一次调了 view"] = broke.state_btn.isEnabled() is True
+    finally:
+        send_logs.send = real_send_logs
     return out
 
 
@@ -427,20 +458,22 @@ def log_flow_checks():
         try:
             #: 成功：note 带「[反馈]」前缀，短码进 create
             page.submit({"kind": "bug", "title": "t", "body": "b", "contact": "", "log": True})
+            _wait_feedback_idle(page)
             out["note 是 [反馈] 前缀那条"] = bool(notes) and notes[-1] == "[反馈] t\nb"
             out["create 收到了短码"] = fake.calls[-1][0] == "create" and fake.calls[-1][-1] == "AB2CD3"
             #: 不带日志：send_logs 一次不调，短码 None
             notes.clear()
             page.submit({"kind": "bug", "title": "t2", "body": "b", "contact": "", "log": False})
+            _wait_feedback_idle(page)
             out["不带日志不寄日志"] = notes == [] and fake.calls[-1][-1] is None
             #: 日志没发出去：切 retry 那一页，create 不调
             state["ok"] = False
             state["error"] = "没网"
-            got = page.submit({"kind": "bug", "title": "t3", "body": "b", "contact": "", "log": True})
-            out["没发出去报 log_error"] = got == {"ok": False, "log_error": "没网"}
+            page.submit({"kind": "bug", "title": "t3", "body": "b", "contact": "", "log": True})
+            _wait_feedback_idle(page)
             out["切到 retry 那一页"] = page.dialog.stack.currentIndex() == 2
             out["retry 写了原因"] = "没网" in page.dialog.retry_text.text()
-            out["retry 那趟没发 create"] = fake.calls[-1][0] == "create"  # 最后一条 create 还是 t2 那次
+            out["retry 那趟没发 create"] = fake.calls[-1][0] == "create" and fake.calls[-1][2] == "t2"
         finally:
             send_logs.send = real_send
     return out
@@ -571,9 +604,88 @@ def lifecycle_checks():
     return out
 
 
+def routing_and_async_checks():
+    """空筛选看全部路由、校验拦截、删帖失败保留卡片、Dialog 标志与异步提交超时恢复。"""
+    import threading
+    from PySide6.QtCore import Qt
+
+    out = {}
+    with Fake() as fake:
+        page = F.FeedbackPage(data=fake.view())
+        # 1. Dialog 窗口标志
+        out["FeedbackDialog 具 Dialog 标志"] = bool(page.dialog.windowFlags() & Qt.WindowType.Dialog)
+        out["ConfirmBox 具 Dialog 标志"] = bool(page.confirm.windowFlags() & Qt.WindowType.Dialog)
+
+        # 2. 空筛选态「看全部」调用 _clear_filter
+        cleared = []
+        orig_clear = page._clear_filter
+        page._clear_filter = lambda: (cleared.append(True), orig_clear())[1]
+        page.bar.set_view({"sort": "hot", "kind": "", "status": "", "q": "无匹配关键字"})
+        page.rerender()
+        page.state_action()
+        out["看全部调用 _clear_filter"] = cleared == [True]
+        out["看全部恢复全部卡片且不开弹窗"] = page.shown() == 3 and page.dialog.isHidden() is True
+
+        # 无帖子空态仍打开弹窗
+        empty_page = F.FeedbackPage(data={"ok": True, "posts": [], "voted": [], "mine": [], "reported": []})
+        empty_page.state_action()
+        out["无帖子空态点击发反馈打开弹窗"] = empty_page.dialog.isHidden() is False
+        empty_page.close_dialog()
+
+        # 3. 校验失败立即 return 不触发提交
+        before_calls = len(fake.calls)
+        emitted = []
+        page.dialog.submitted.connect(emitted.append)
+        page.dialog.fill("bug", "两字", "内容")
+        res_short = page.dialog.send()
+        page.dialog.fill("bug", "   ", "内容")
+        res_empty = page.dialog.send()
+        page.dialog.fill("bug", "正常标题四字", "内容", "12")
+        res_bad_qq = page.dialog.send()
+        out["校验失败返回 None 且不发射 submitted"] = (
+            res_short is None and res_empty is None and res_bad_qq is None
+            and emitted == [] and len(fake.calls) == before_calls
+            and page.dialog.stack.currentIndex() == 0)
+
+        # 4. 删帖失败保留卡片并恢复删除按钮
+        real_del = feedback.delete
+        feedback.delete = lambda n: {"ok": False, "error": "网络超时"}
+        try:
+            page._delete(7)
+            _wait_feedback_idle(page)
+            out["删帖失败保留卡片"] = 7 in page.cards and page.shown() == 3
+            out["删帖失败恢复删除按钮与中文提示"] = (
+                page.cards[7].delete_btn.isEnabled() is True and "没删掉" in page.msg_text.text())
+        finally:
+            feedback.delete = real_del
+
+        # 5. 发帖失败恢复按钮可点并提示中文错误 且在后台线程运行
+        submit_tid = []
+        real_create = feedback.create
+        main_tid = threading.get_ident()
+
+        def fail_create(kind, title, body, log_code=None, contact=""):
+            submit_tid.append(threading.get_ident())
+            return {"ok": False, "error": "请求超时"}
+
+        feedback.create = fail_create
+        try:
+            page.submit({"kind": "bug", "title": "测试标题一", "body": "内容", "contact": "", "log": False})
+            _wait_feedback_idle(page)
+            out["发帖在后台线程执行"] = bool(submit_tid) and submit_tid[0] != main_tid
+            out["发帖失败恢复按钮并显示中文提示"] = (
+                page.dialog.submit.isEnabled() is True and "请求超时" in page.dialog.form_err.text())
+        finally:
+            feedback.create = real_create
+        page.deleteLater()
+        empty_page.deleteLater()
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("filter_checks", filter_checks),
           ("query_checks", query_checks), ("page_checks", page_checks),
-          ("log_flow_checks", log_flow_checks), ("lifecycle_checks", lifecycle_checks))
+          ("log_flow_checks", log_flow_checks), ("lifecycle_checks", lifecycle_checks),
+          ("routing_and_async_checks", routing_and_async_checks))
 
 
 def copy_group():

@@ -544,8 +544,87 @@ def live_px_checks():
     return out
 
 
+def leak_and_wiring_checks():
+    """控件泄漏清理与周报交互接线单测。"""
+    from PySide6.QtCore import QEvent  # noqa: PLC0415
+
+    out = {}
+    # 1) ScrimBoard.set_rows 反复刷新不堆积 ScrimRow / PlayerRow
+    board = S.ScrimBoard(board=EV[0], cols=COLS, rows=ROWS, updated="12-01 23:50")
+    for _ in range(5):
+        board.set_rows(ROWS, COLS, "12-01 23:55", EV[0])
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    expected_rows = len(ROWS) + sum(len(r.get("players") or []) for r in ROWS)
+    out["ScrimBoard 反复 set_rows 布局子项不膨胀"] = board.rows_box.count() == expected_rows
+    out["ScrimBoard 反复 set_rows 无残留 PlayerRow"] = len(board.findChildren(S.PlayerRow)) == 1
+    out["ScrimBoard 反复 set_rows 无残留 ScrimRow"] = len(board.findChildren(S.ScrimRow)) == len(ROWS)
+
+    # 2) WkBoard.set_view 反复刷新不叠放 (0,0)/(0,1) 表头且子控件不膨胀
+    wk_board = S.WkBoard(view=WK)
+    for _ in range(5):
+        wk_board.set_view(WK)
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    out["WkBoard 反复 set_view 表头网格不叠加"] = wk_board._grid.count() == 2 + len(WK["cols"])
+    out["WkBoard 反复 set_view 胶囊网格不膨胀"] = wk_board._chips_box.count() == 6
+    out["WkBoard 反复 set_view 行布局不膨胀"] = wk_board.rows_box.count() == len(WK["rows"])
+    out["WkBoard 反复 set_view 无残留 WkRow"] = len(wk_board.findChildren(S.WkRow)) == len(WK["rows"])
+
+    # 3) 周报周切换、筛选与排序连槽可触发刷新
+    page = S.WeeklyPage(view=WK)
+    week_picked = []
+    filter_picked = []
+    sort_picked = []
+    if hasattr(page, "asked_pick_week"):
+        page.asked_pick_week.connect(lambda w: week_picked.append(w))
+    if hasattr(page, "asked_filter"):
+        page.asked_filter.connect(lambda kind, val: filter_picked.append((kind, val)))
+    if hasattr(page, "asked_sort"):
+        page.asked_sort.connect(lambda key, order: sort_picked.append((key, order)))
+    page.weeks[1].name.mousePressEvent(None)
+    out["WeeklyPage 点周芯片切换当前周并刷新"] = (
+        week_picked == ["2026-11-24"]
+        and page.weeks[1].on() is True
+        and page.weeks[0].on() is False
+        and "11-24 – 11-30" in page.board.sub.text()
+    )
+    # 点筛选芯片（切到英雄榜）
+    legend_chip = next(c for c in page.board.chips if c.text() == "英雄")
+    legend_chip.name.mousePressEvent(None)
+    out["WeeklyPage 点筛选芯片刷新榜标题与选中态"] = (
+        len(filter_picked) == 1
+        and filter_picked[0] == ("board", "legends")
+        and page.board.name.text() == "英雄榜"
+    )
+    # 点排序表头（切到第 0 列「局数」）
+    page.board.heads[0].label.mousePressEvent(None)
+    out["WeeklyPage 点排序表头刷新排序态"] = (
+        len(sort_picked) == 1
+        and sort_picked[0][0] == "games"
+        and page.board.heads[0].on() is True
+        and page.board.heads[1].on() is False
+    )
+
+    # 4) 边界：无周报数据时切换筛选/排序不抛异常
+    empty_wk = dict(WK, weeks=[], rows=[], cols=[], boards=[{"key": "teams", "label": "队伍", "on": True, "url": ""}],
+                    maps=[], regions=[])
+    empty_page = S.WeeklyPage(view=empty_wk)
+    empty_ok = True
+    try:
+        if empty_page.board.chips:
+            empty_page.board.chips[0].name.mousePressEvent(None)
+        if hasattr(empty_page.board, "_on_sort_col"):
+            empty_page.board._on_sort_col("missing_col")
+    except Exception:  # noqa: BLE001
+        empty_ok = False
+    out["WeeklyPage 空数据切换筛选与排序不抛异常"] = empty_ok
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("chip_checks", chip_checks), ("board_checks", board_checks),
-          ("wk_checks", wk_checks), ("double_checks", double_checks), ("live_px_checks", live_px_checks))
+          ("wk_checks", wk_checks), ("double_checks", double_checks), ("live_px_checks", live_px_checks),
+          ("leak_and_wiring_checks", leak_and_wiring_checks))
 def main():
     good = total = 0
     for name, func in groups:

@@ -787,7 +787,7 @@ class FeedbackDialog(_Themed, QWidget):
     submitted = Signal(dict)  # {"kind", "title", "body", "contact", "log"}
 
     def __init__(self, parent=None):
-        QWidget.__init__(self, parent)
+        QWidget.__init__(self, parent, Qt.WindowType.Dialog)
         self.setObjectName("evoFbDialog")
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 14, 18, 14)
@@ -1051,13 +1051,18 @@ class FeedbackDialog(_Themed, QWidget):
                 "contact": self.contact.text(), "log": with_log and self.log_box.isChecked()}
 
     def send(self, with_log=True):
-        self.contact_err.setText(contact_error(self.contact.text()))
-        self.title_err.setText(title_error(self.title_in.text()))
-        #: `:142` 那一页：点下去先摆「正在发送…」，宿主发完再 `step("form")` / `step("retry")`
-        #: （壳里 `submit()` 是同步的，所以这一页只有一闪；异步那条路才看得见）
+        c_err = contact_error(self.contact.text())
+        t_err = title_error(self.title_in.text())
+        if not t_err and not self.title_in.text().strip():
+            t_err = f"标题至少 {feedback.TITLE_MIN} 个字"
+        self.contact_err.setText(c_err)
+        self.title_err.setText(t_err)
+        if c_err or t_err:
+            return None
+        payload = self.payload(with_log)
         self.step("busy")
-        self.submitted.emit(self.payload(with_log))
-        return self.payload(with_log)
+        self.submitted.emit(payload)
+        return payload
 
     def fill(self, kind="bug", title="", body="", contact=""):
         """测试用：把三格填上。"""
@@ -1098,7 +1103,7 @@ class ConfirmBox(_Themed, QFrame):
     yes = Signal(object)
 
     def __init__(self, parent=None):
-        QFrame.__init__(self, parent)
+        QFrame.__init__(self, parent, Qt.WindowType.Dialog)
         self.setObjectName("evoFbConfirm")
         self._action = None  # `ask()` 之前是 None：那颗「确定」得能空点（整窗冒烟那一趟点了它）
         box = QVBoxLayout(self)
@@ -1177,6 +1182,8 @@ class FeedbackPage(_Themed, QWidget):
     """
 
     back = Signal()
+    _submit_done = Signal(dict)
+    _delete_done = Signal(int, dict)
 
     def __init__(self, parent=None, defer=True, data=None):
         QWidget.__init__(self, parent)
@@ -1184,6 +1191,10 @@ class FeedbackPage(_Themed, QWidget):
         self._loaded = not defer
         self._loader = None  # 在跑的那个后台取数（_Loader），第 61 轮
         self._loading = False  # 普通 bool 不用 QObject property：_Loader 删了就读不动了
+        self._submitting = False
+        self._deleting = set()
+        self._submit_done.connect(self._on_submit_done, Qt.ConnectionType.QueuedConnection)
+        self._delete_done.connect(self._on_delete_done, Qt.ConnectionType.QueuedConnection)
         self._data = data or {}
         self._posts = (data or {}).get("posts") or []
         voted, mine, reported = local_sets(data)
@@ -1347,6 +1358,7 @@ class FeedbackPage(_Themed, QWidget):
     def _on_bg_loaded(self, got):
         from shiboken6 import isValid
 
+        self._loading = False
         loader = self.sender() or self._loader
         if self._loader is loader:
             self._loader = None
@@ -1354,7 +1366,7 @@ class FeedbackPage(_Themed, QWidget):
         if loader is not None and isValid(loader):
             loader.deleteLater()
 
-    def _bg_reload(self):
+    def _bg_reload(self, force=False):
         """网络那一趟丢后台线程；回来 `set_data` 换新的。
 
         `self._loader` 记着在跑的那一个，已经在跑就不再起第二个（连点两次不会问两遍）。
@@ -1363,39 +1375,42 @@ class FeedbackPage(_Themed, QWidget):
         from shiboken6 import isValid
 
         if self._loading:
-            return  # 上一趟还没回来
+            return self._loader  # 上一趟还没回来
         self._loading = True
         self.loading.setVisible(True)  # `feedback.html:53` 那句「正在读取反馈…」
+        self.state_btn.setEnabled(False)
         loader = _Loader(self)
         self._loader = loader
         loader.done.connect(self._on_bg_loaded, Qt.ConnectionType.QueuedConnection)
 
         def run():
+            delivered = False
             try:
-                got = feedback.view()
+                got = feedback.view(force=force)
             except Exception as e:  # noqa: BLE001  后台线程里炸了就写一句话 别把进程带走
                 got = {"ok": False, "error": str(e), "offline": False}
             try:
                 if isValid(self) and isValid(loader):
                     loader.done.emit(got)
+                    delivered = True
             except RuntimeError:
                 pass
             finally:
-                self._loading = False  # 普通属性不是 QObject property _Loader 删除后仍安全
+                if not delivered:
+                    self._loading = False  # 普通属性不是 QObject property _Loader 删除后仍安全
 
         threading.Thread(target=run, daemon=True, name="evo-feedback").start()
         return loader
 
     # ---------- 数据 ----------
     def reload(self, force=False):
-        """问一次 `/feedback/list`（`feedback.view`；30 秒内不重下）。"""
-        got = feedback.view(force=force)
-        self.set_data(got)
-        return got
+        """问一次 `/feedback/list`（`feedback.view`；后台线程执行不阻塞主线程）。"""
+        return self._bg_reload(force=force)
 
     def set_data(self, got):
         self._data = got or {}
         self.loading.setVisible(False)  # 回来了：`feedback.html:53` 那句收起来
+        self.state_btn.setEnabled(True)
         voted, mine, reported = local_sets(got)
         self._voted, self._mine, self._reported = voted, mine, reported
         if not got.get("ok"):
@@ -1432,9 +1447,13 @@ class FeedbackPage(_Themed, QWidget):
         if found is None:
             self.state.setVisible(False)
         else:
-            self.show_state(found[0], found[1], found[2], "dialog" if self._posts else "open")
+            self.show_state(found[0], found[1], found[2], "clear" if self._posts else "open")
         self.apply_theme()
         return shown
+
+    def _clear_filter(self):
+        self.bar.set_view({"sort": "hot", "kind": "", "status": "", "q": ""})
+        return self.rerender()
 
     def show_state(self, title, text, button, action):
         self.state_title.setText(title)
@@ -1453,9 +1472,7 @@ class FeedbackPage(_Themed, QWidget):
             return self.reload(force=True)
         if self._state_action in ("dialog", "open"):
             return self.open_dialog()
-        # 「看全部」：清掉筛选
-        self.bar.set_view({"sort": "hot", "kind": "", "status": "", "q": ""})
-        return self.rerender()
+        return self._clear_filter()
 
     # ---------- 三个动作 ----------
     def _vote(self, n, on):
@@ -1501,44 +1518,108 @@ class FeedbackPage(_Themed, QWidget):
         return got
 
     def _delete(self, n):
-        self._posts = [p for p in self._posts if p.get("n") != n]
-        got = feedback.delete(n)
-        #: ⚠ 第 231 轮：`:449`「删掉了第 N 条」
-        self.say(f"删掉了第 {n} 条" if got.get("ok")
-                 else "没删掉：" + (got.get("error") or "Evo 的后台没有回答"))
-        self.rerender()
-        return got
+        from shiboken6 import isValid
+
+        if n in self._deleting:
+            return None
+        self._deleting.add(n)
+        card = self.cards.get(n)
+        if card is not None and isValid(card):
+            card.delete_btn.setEnabled(False)
+
+        def run():
+            delivered = False
+            try:
+                got = feedback.delete(n)
+            except Exception as e:  # noqa: BLE001
+                got = {"ok": False, "error": str(e)}
+            try:
+                if isValid(self):
+                    self._delete_done.emit(n, got)
+                    delivered = True
+            except RuntimeError:
+                pass
+            finally:
+                if not delivered:
+                    self._deleting.discard(n)
+
+        threading.Thread(target=run, daemon=True, name="evo-feedback-delete").start()
+        return None
+
+    def _on_delete_done(self, n, got):
+        from shiboken6 import isValid
+
+        self._deleting.discard(n)
+        if got.get("ok"):
+            self._posts = [p for p in self._posts if p.get("n") != n]
+            self.dialog.set_posts(self._posts)
+            self.say(f"删掉了第 {n} 条")
+            self.rerender()
+        else:
+            card = self.cards.get(n)
+            if card is not None and isValid(card):
+                card.delete_btn.setEnabled(True)
+            self.say("没删掉：" + (got.get("error") or "Evo 的后台没有回答"))
 
     def submit(self, payload):
-        """发一条（`feedback.create`）；带日志但日志没发出去时切到失败页。
-
-        ⚠ 第 148 轮（PR #297 评审）：表单那边发的是 `log=True`（布尔），这边读的
-        `log_code`——键对不上永远 None；就算键对上，布尔也过不了 `CODE.fullmatch`。
-        网页 `sendWithLog()` 那条链：勾了「附上日志」→ 先 POST `/settings/send-logs`
-        （note = 「[反馈] 标题\\n内容」）拿 6 位短码 → `feedback.create` 带上短码；
-        日志没发出去 → logfail 那一页（返回修改 / 再试一次 / 不带日志发布）。"""
+        """发一条（`feedback.create`）；后台线程执行，带日志但日志没发出去时切到失败页。"""
+        from shiboken6 import isValid
         import send_logs  # noqa: PLC0415
 
-        log_code = None
-        if payload.get("log"):
-            got_logs = send_logs.send(f"[反馈] {payload['title']}\n{payload['body']}")
-            if got_logs.get("ok"):
-                log_code = got_logs.get("code")
-            else:
-                self.dialog.step("retry")
-                self.dialog.retry_text.setText(
-                    f"日志没发出去：{got_logs.get('error') or 'Evo 的后台没有回答'}")
-                return {"ok": False, "log_error": got_logs.get("error", "")}
-        got = feedback.create(payload["kind"], payload["title"], payload["body"],
-                              log_code=log_code, contact=payload.get("contact", ""))
+        if self._submitting:
+            return None
+        self._submitting = True
+        self.dialog.submit.setEnabled(False)
+        self.dialog.step("busy")
+        data = dict(payload)
+
+        def run():
+            delivered = False
+            try:
+                try:
+                    log_code = None
+                    if data.get("log"):
+                        got_logs = send_logs.send(f"[反馈] {data['title']}\n{data['body']}")
+                        if got_logs.get("ok"):
+                            log_code = got_logs.get("code")
+                        else:
+                            got = {"ok": False, "log_error": got_logs.get("error", "")}
+                            if isValid(self):
+                                self._submit_done.emit(got)
+                                delivered = True
+                            return
+                    got = feedback.create(data["kind"], data["title"], data["body"],
+                                          log_code=log_code, contact=data.get("contact", ""))
+                except Exception as e:  # noqa: BLE001
+                    got = {"ok": False, "error": str(e)}
+                try:
+                    if isValid(self):
+                        self._submit_done.emit(got)
+                        delivered = True
+                except RuntimeError:
+                    pass
+            finally:
+                if not delivered:
+                    self._submitting = False
+
+        threading.Thread(target=run, daemon=True, name="evo-feedback-submit").start()
+        return None
+
+    def _on_submit_done(self, got):
+        self._submitting = False
+        self.dialog.submit.setEnabled(True)
+        if "log_error" in got:
+            self.dialog.step("retry")
+            self.dialog.retry_text.setText(
+                f"日志没发出去：{got.get('log_error') or 'Evo 的后台没有回答'}")
+            return
         if not got.get("ok"):
-            self.dialog.show_error(got.get("error", ""))
-        else:
-            self.dialog.setVisible(False)
-            self._mine.add(got.get("post"))
-            self._voted.add(got.get("post"))
-            self.reload(force=True)
-        return got
+            self.dialog.show_error(got.get("error") or "Evo 的后台没有回答")
+            return
+        self.dialog.setVisible(False)
+        self._mine.add(got.get("post"))
+        self._voted.add(got.get("post"))
+        self.reload(force=True)
 
     def say(self, text):
         """`feedback.html:45` 那个 `#fb-msg`（`role="status"` hidden）的壳等价。

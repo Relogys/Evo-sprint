@@ -1234,6 +1234,17 @@ def _test_extra(section, key, value):
     if key == "test_delete":
         #: `:871` 删成功那句 / `:875` 删失败那句。`RecordingTest.delete()` 回 `None` 就是成了
         #: （`:1877` 那条链：`delete()` 返回问题描述，没问题回 None）
+        # 删除试录前先通知宿主释放播放器句柄 避免 Windows 文件锁导致删除失败
+        host = section
+        for _ in range(6):
+            stop_mic = getattr(host, "_stop_mic_test", None)
+            if callable(stop_mic):
+                stop_mic()
+                break
+            parent = host.parentWidget()
+            if parent is None or parent is host:
+                break
+            host = parent
         text = test.delete()
         section._test_status("idle", None)
         return TEST_DELETED if text is None else (text or TEST_DELETE_FAIL)
@@ -2171,7 +2182,9 @@ class RecPanel(QScrollArea):
             text = move_videos_text({"move": st})
             line.desc.setText(text)
             line.desc.setVisible(bool(text))
-        self.section.move_start.setVisible(move_videos_shown({"move": st}))
+        btn = getattr(self.section, "move_start", None)
+        if btn is not None:
+            btn.setVisible(move_videos_shown({"move": st}))
         if phase in ("copying", "verifying"):
             return phase
         self._move_t.stop()
