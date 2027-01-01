@@ -1397,6 +1397,245 @@ def timer_and_dialog_checks():
     return out
 
 
+def avatar_and_interaction_checks():
+    """头像懒加载并发限流、清缓存钩子、刷新、切页恢复轮询与关注交互契约。"""
+    import threading
+    import time
+    import urllib.request
+    import shiboken6
+    from PySide6.QtCore import QBuffer, QCoreApplication, QEvent, QIODevice, Qt
+    from PySide6.QtGui import QColor, QImage
+    from PySide6.QtTest import QTest
+    import app_settings
+    import follows
+    import qt_shell
+
+    out = {}
+
+    # 造一张合法 PNG 字节供模拟 urlopen 返回
+    img = QImage(16, 16, QImage.Format.Format_ARGB32)
+    img.fill(QColor("#ff5a5a"))
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG")
+    png_bytes = bytes(buf.data())
+    buf.close()
+
+    # 1. 懒加载与 QThreadPool 并发限流 + 非阻塞主线程 + 已销毁卡片丢弃回填 + 清缓存钩子
+    real_urlopen = urllib.request.urlopen
+    main_tid = threading.get_ident()
+    gate = threading.Event()
+    calls = []
+    call_threads = []
+    active = [0]
+    peak = [0]
+    lock = threading.Lock()
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self):
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=6):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        tid = threading.get_ident()
+        with lock:
+            calls.append(url)
+            call_threads.append(tid)
+            active[0] += 1
+            if active[0] > peak[0]:
+                peak[0] = active[0]
+        gate.wait(2.0)
+        with lock:
+            active[0] -= 1
+        return _FakeResp(png_bytes)
+
+    E._AVATARS.clear()
+    urllib.request.urlopen = _fake_urlopen
+    cards = []
+    try:
+        hidden_card = E.StreamerCard()
+        hidden_card.set_member({"id": "h1", "name": "Hidden", "platform": "bilibili", "room": "1"})
+        hidden_card.set_state({"state": live_status.LIVE, "title": "直播中", "avatar": "https://img.example/h1.png"})
+        cards.append(hidden_card)
+        out["隐藏卡片不提前下载头像"] = len(calls) == 0
+
+        # 创建 6 张可见卡片验证非阻塞主线程与并发上限 4
+        t0 = time.monotonic()
+        for idx in range(6):
+            card = E.StreamerCard()
+            card.set_member({"id": f"v{idx}", "name": f"V{idx}", "platform": "bilibili", "room": str(idx)})
+            card.show()
+            app.processEvents()
+            card.set_state({"state": live_status.LIVE, "title": "直播中",
+                            "avatar": f"https://img.example/v{idx}.png"})
+            cards.append(card)
+        elapsed = time.monotonic() - t0
+        out["可见卡片 set_state 不阻塞主线程"] = elapsed < 0.8
+
+        # 销毁其中一张并切换另一张为未开播 验证过期回调不崩溃且不覆盖新状态
+        deleted_card = cards[1]
+        switched_card = cards[2]
+        deleted_card.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+        switched_card.set_state({"state": "offline"})
+
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and len(calls) < 4:
+            time.sleep(0.01)
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if len(calls) >= 6 and "https://img.example/v5.png" in E._AVATARS:
+                break
+            time.sleep(0.01)
+        app.processEvents()
+
+        out["头像下载在后台线程执行"] = bool(call_threads) and all(tid != main_tid for tid in call_threads)
+        out["QThreadPool 并发数不超过 4"] = 1 <= peak[0] <= 4
+        out["可见卡片头像回填到控件与缓存"] = (
+            "https://img.example/v5.png" in E._AVATARS
+            and E._AVATARS["https://img.example/v5.png"] is not None
+            and not cards[-1].avatar.pixmap().isNull())
+        out["过期与已删除卡片回填安全丢弃"] = (
+            not shiboken6.isValid(deleted_card)
+            and switched_card.avatar.pixmap().isNull()
+            and switched_card.avatar.text() == "V")
+
+        # 隐藏卡片首次显示时触发懒加载
+        hidden_card.show()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if "https://img.example/h1.png" in E._AVATARS:
+                break
+            time.sleep(0.01)
+        app.processEvents()
+        out["卡片首次可见时懒加载头像"] = (
+            "https://img.example/h1.png" in E._AVATARS
+            and not hidden_card.avatar.pixmap().isNull())
+
+        # qt_shell._clear_image_caches 清理 _AVATARS
+        qt_shell._clear_image_caches()
+        out["qt_shell 清缓存钩子清空 _AVATARS"] = len(E._AVATARS) == 0
+    finally:
+        gate.set()
+        urllib.request.urlopen = real_urlopen
+        for card in cards:
+            if shiboken6.isValid(card):
+                card.close()
+                card.deleteLater()
+        app.processEvents()
+
+    # 2. _press_refresh 调用 _ask_live 并正确维护 _asking 与按钮禁用态
+    page = E.EsportsPage(data=fake_data(), defer=True, now=NOW)
+    page.resize(1200, 800)
+    page.show()
+    app.processEvents()
+    real_ask = E.LIVE_ASK
+    real_live = E.live_statuses
+    fetch_gate = threading.Event()
+    ask_calls = []
+
+    def _slow_live(_data):
+        ask_calls.append(1)
+        fetch_gate.wait(2.0)
+        return {"events": {}, "streamers": {"p1": {"state": live_status.LIVE, "title": "排位中", "avatar": ""},
+                                            "p3": {"state": live_status.LIVE, "title": "打rank", "avatar": ""}}}
+
+    E.LIVE_ASK = True
+    E.live_statuses = _slow_live
+    try:
+        page.set_statuses({"p1": {"state": "offline"}, "p3": {"state": "offline"}, "s1": {"state": "offline"}})
+        page._press_refresh()
+        out["点击刷新触发 _ask_live 并禁用按钮"] = (
+            getattr(page, "_live_pending", False) is True
+            and page._asking is True
+            and not page.st_refresh.isEnabled()
+            and page.st_count.text() == E.ASKING)
+
+        # 3. 切页隐藏停表 后台返回后切回页面自动恢复并消费结果
+        page.hide()
+        app.processEvents()
+        timer_hidden = getattr(page, "_live_timer", None)
+        hidden_stopped = timer_hidden is not None and not timer_hidden.isActive()
+        fetch_gate.set()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and getattr(page, "_live_box", None) is None:
+            time.sleep(0.01)
+        page.show()
+        app.processEvents()
+        out["切回页面恢复轮询并消费结果"] = (
+            hidden_stopped
+            and bool(ask_calls)
+            and getattr(page, "_live_pending", None) is False
+            and page._asking is False
+            and page.st_refresh.isEnabled()
+            and page.streamer_cards["p1"].state.text() == "排位中")
+    finally:
+        fetch_gate.set()
+        E.LIVE_ASK = real_ask
+        E.live_statuses = real_live
+        page.close()
+        page.deleteLater()
+        app.processEvents()
+
+    # 4. 关注过滤 + FollowSection 卡片点击 + FollowNotifyDialog 点击按钮关闭
+    app_settings.set_value(follows.KEY, [])
+    app_settings.set_value(follows.NOTIFY_KEY, None)
+    page2 = E.EsportsPage(data=fake_data(), defer=True, now=NOW)
+    page2.resize(1200, 800)
+    page2.show()
+    app.processEvents()
+    try:
+        # 仅关注 p1 再回填 p1 与 p3 均在播
+        page2._star("p1")
+        app.processEvents()
+        dlg = page2._follow_dialog
+        dlg_opened = dlg is not None and dlg.isVisible()
+        if dlg is not None:
+            dlg.yes.click()
+            app.processEvents()
+        out["FollowNotifyDialog 点确定后关闭并持久化"] = (
+            dlg_opened
+            and dlg is not None
+            and not dlg.isVisible()
+            and follows.notify() is True)
+
+        page2.set_statuses({
+            "p1": {"state": live_status.LIVE, "title": "排位中", "avatar": ""},
+            "p3": {"state": live_status.LIVE, "title": "别的主播", "avatar": ""},
+            "s1": {"state": "offline"},
+        })
+        app.processEvents()
+        out["set_statuses 关注分组仅保留已关注主播"] = list(page2.follow.cards.keys()) == ["p1"]
+
+        watched = []
+        page2.watch.connect(watched.append)
+        fav_card = page2.follow.cards.get("p1")
+        if fav_card is not None:
+            QTest.mouseClick(fav_card, Qt.MouseButton.LeftButton)
+            app.processEvents()
+        out["FollowSection 卡片点击触发 watch 信号"] = watched == ["p1"]
+    finally:
+        app_settings.set_value(follows.KEY, [])
+        app_settings.set_value(follows.NOTIFY_KEY, None)
+        page2.close()
+        page2.deleteLater()
+        app.processEvents()
+    return out
+
+
 def main():
     """六组全过 → True（`run_all.run_one()` 是 `import_module(m).main()`，`None` 当跳过）。"""
     groups = (("logic_checks", logic_checks), ("collect_checks", collect_checks),
@@ -1405,7 +1644,8 @@ def main():
               ("data_attr_checks", data_attr_checks), ("tool_checks", tool_checks),
               ("pick_checks", pick_checks), ("fold_checks", fold_checks),
               ("px_checks", px_checks), ("menu_key_checks", menu_key_checks),
-              ("lifecycle_checks", lifecycle_checks), ("timer_and_dialog_checks", timer_and_dialog_checks))
+              ("lifecycle_checks", lifecycle_checks), ("timer_and_dialog_checks", timer_and_dialog_checks),
+              ("avatar_and_interaction_checks", avatar_and_interaction_checks))
     good = total = 0
     for name, func in groups:
         print(f"[{name}]")
