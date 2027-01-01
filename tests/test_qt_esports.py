@@ -1397,6 +1397,228 @@ def timer_and_dialog_checks():
     return out
 
 
+def async_avatar_refresh_follow_checks():
+    """异步头像拉取、退出清缓存、刷新重查、切页恢复轮询与关注交互契约。"""
+    import threading  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+    import follows  # noqa: PLC0415
+    import qt_shell  # noqa: PLC0415
+    import shiboken6  # noqa: PLC0415
+    from PySide6.QtCore import QBuffer, QByteArray, QCoreApplication, QEvent, QIODevice, Qt  # noqa: PLC0415
+    from PySide6.QtGui import QColor, QImage  # noqa: PLC0415
+    from PySide6.QtTest import QTest  # noqa: PLC0415
+
+    out = {}
+
+    def _make_png():
+        img = QImage(16, 16, QImage.Format.Format_ARGB32)
+        img.fill(QColor("#ff5a5a"))
+        buf = QByteArray()
+        io = QBuffer(buf)
+        io.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(io, "PNG")
+        io.close()
+        return bytes(buf)
+
+    png_bytes = _make_png()
+
+    # 1. avatar_pixmap 主线程不阻塞网络 + 后台异步回填 + 失败缓存不死循环 + 销毁卡片安全忽略
+    E._AVATARS.clear()
+    if hasattr(E, "clear_avatar_cache"):
+        E.clear_avatar_cache()
+
+    gate = threading.Event()
+    calls = []
+    real_urlopen = urllib.request.urlopen
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self):
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=6):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        calls.append(url)
+        if "slow.png" in url:
+            gate.wait(2.0)
+            return _FakeResp(png_bytes)
+        if "corrupt.png" in url:
+            return _FakeResp(b"not-a-valid-image")
+        if "dead.png" in url:
+            gate.wait(2.0)
+            return _FakeResp(png_bytes)
+        raise OSError("network blocked")
+
+    urllib.request.urlopen = _fake_urlopen
+    try:
+        card = E.StreamerCard()
+        card.set_member({"id": "s1", "name": "小主播", "platform": "bilibili", "room": "9"})
+        t0 = time.monotonic()
+        card.set_state({"state": live_status.LIVE, "title": "直播中", "avatar": "https://img.example/slow.png"})
+        elapsed = time.monotonic() - t0
+        out["主线程 avatar_pixmap 不阻塞网络"] = elapsed < 0.5 and card.avatar.text() == "小"
+
+        # 重复请求同一 URL 应去重
+        E.avatar_pixmap("https://img.example/slow.png")
+        gate.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and "https://img.example/slow.png" not in E._AVATARS:
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        cached_pix = E._AVATARS.get("https://img.example/slow.png")
+        out["异步回填 QPixmap 并更新卡片"] = (
+            cached_pix is not None and not cached_pix.isNull()
+            and not card.avatar.pixmap().isNull() and card.avatar.text() == "")
+        out["相同 URL 下载去重"] = calls.count("https://img.example/slow.png") == 1
+
+        # 损坏字节记录失败缓存，再次调用不重试
+        E.avatar_pixmap("https://img.example/corrupt.png")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and "https://img.example/corrupt.png" not in E._AVATARS:
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        E.avatar_pixmap("https://img.example/corrupt.png")
+        out["损坏字节保留占位并避免重复重试"] = (
+            "https://img.example/corrupt.png" in E._AVATARS
+            and E._AVATARS["https://img.example/corrupt.png"] is None
+            and calls.count("https://img.example/corrupt.png") == 1)
+
+        # 卡片销毁后迟到字节回调不抛异常
+        gate.clear()
+        dead_card = E.StreamerCard()
+        dead_card.set_member({"id": "s2", "name": "退场主播", "platform": "bilibili", "room": "10"})
+        dead_card.set_state({"state": live_status.LIVE, "title": "直播中", "avatar": "https://img.example/dead.png"})
+        dead_card.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+        gate.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and "https://img.example/dead.png" not in E._AVATARS:
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        out["卡片销毁后迟到头像回调安全忽略"] = not shiboken6.isValid(dead_card)
+
+        card.deleteLater()
+        app.processEvents()
+    finally:
+        gate.set()
+        urllib.request.urlopen = real_urlopen
+
+    # 2. qt_shell._clear_image_caches() 清空 qt_esports._AVATARS
+    E._AVATARS["https://img.example/cache_test.png"] = None
+    qt_shell._clear_image_caches()
+    out["qt_shell._clear_image_caches 清空 _AVATARS"] = len(E._AVATARS) == 0
+
+    # 3. 点击刷新调用 _ask_live() 并在结束/失败时更新 st_count
+    page = E.EsportsPage(data=fake_data(), defer=True, now=NOW)
+    page.resize(1200, 800)
+    page.show()
+    app.processEvents()
+
+    real_ask = E.LIVE_ASK
+    real_live = E.live_statuses
+    ask_calls = []
+    real_method = page._ask_live
+    try:
+        E.LIVE_ASK = True
+        page.set_statuses({"p1": {"state": live_status.LIVE, "title": "排位中", "avatar": ""}})
+
+        def _spy_ask():
+            ask_calls.append(1)
+            return real_method()
+
+        page._ask_live = _spy_ask
+        E.live_statuses = lambda _data: (_ for _ in ()).throw(RuntimeError("boom"))
+        page.st_refresh.click()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and getattr(page, "_live_pending", False):
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        out["点击刷新调用 _ask_live"] = len(ask_calls) == 1
+        out["刷新失败后更新 st_count 并恢复按钮"] = (
+            "没查到" in page.st_count.text() and page.st_refresh.isEnabled())
+
+        # 4. 离页停表后回页重启 _live_timer（即使 _loaded 已为 True）
+        E.live_statuses = lambda _data: {"events": {}, "streamers": {"p1": {"state": live_status.LIVE, "title": "打排位"}}}
+        page._ask_live = real_method
+        page._ask_live()
+        timer_before = getattr(page, "_live_timer", None)
+        page.hide()
+        app.processEvents()
+        stopped_on_hide = timer_before is not None and not timer_before.isActive()
+        page.show()
+        app.processEvents()
+        timer_after = getattr(page, "_live_timer", None)
+        out["离页停表后回页重启 _live_timer"] = (
+            stopped_on_hide and page.loaded()
+            and timer_after is not None and timer_after.isActive())
+    finally:
+        E.LIVE_ASK = real_ask
+        E.live_statuses = real_live
+        page._stop_timers()
+
+    # 5. set_statuses 严格按 follow["ids"] 过滤“我关注的”，卡片可点击，开播提醒弹窗点是/否可关闭
+    follows.set_following("p1", True)
+    follows.set_following("p3", False)
+    follows.set_following("s1", False)
+    page._data["follow"] = E.follow_of(page._payload, NOW)
+    page.set_statuses({
+        "p1": {"state": live_status.LIVE, "title": "已关注开播", "avatar": ""},
+        "p3": {"state": live_status.LIVE, "title": "未关注开播", "avatar": ""},
+        "s1": {"state": live_status.LIVE, "title": "未关注主播", "avatar": ""},
+    })
+    app.processEvents()
+    out["我关注的仅含已关注主播"] = sorted(page.follow.cards.keys()) == ["p1"]
+
+    watched = []
+    page.watch.connect(watched.append)
+    fav_card = page.follow.cards.get("p1")
+    if fav_card is not None:
+        QTest.mouseClick(fav_card, Qt.MouseButton.LeftButton)
+        app.processEvents()
+    out["我关注的卡片点击触发 watch 信号"] = watched == ["p1"]
+
+    # FollowNotifyDialog 点“不用通知”和“开播时通知我”都能关闭弹窗
+    import app_settings  # noqa: PLC0415
+
+    app_settings.set_value(follows.NOTIFY_KEY, None)
+    dlg_no = page._ask_follow_notify("Oshinja")
+    app.processEvents()
+    no_visible_before = dlg_no is not None and dlg_no.isVisible()
+    if dlg_no is not None:
+        dlg_no.no.click()
+        app.processEvents()
+    no_closed = no_visible_before and not dlg_no.isVisible() and follows.notify() is False
+
+    app_settings.set_value(follows.NOTIFY_KEY, None)
+    dlg_yes = page._ask_follow_notify("Oshinja")
+    app.processEvents()
+    yes_visible_before = dlg_yes is not None and dlg_yes.isVisible()
+    if dlg_yes is not None:
+        dlg_yes.yes.click()
+        app.processEvents()
+    yes_closed = yes_visible_before and not dlg_yes.isVisible() and follows.notify() is True
+    out["开播提醒弹窗点击是/否均可关闭"] = no_closed and yes_closed
+
+    page.close()
+    page.deleteLater()
+    app.processEvents()
+    return out
+
+
 def main():
     """六组全过 → True（`run_all.run_one()` 是 `import_module(m).main()`，`None` 当跳过）。"""
     groups = (("logic_checks", logic_checks), ("collect_checks", collect_checks),
@@ -1405,7 +1627,8 @@ def main():
               ("data_attr_checks", data_attr_checks), ("tool_checks", tool_checks),
               ("pick_checks", pick_checks), ("fold_checks", fold_checks),
               ("px_checks", px_checks), ("menu_key_checks", menu_key_checks),
-              ("lifecycle_checks", lifecycle_checks), ("timer_and_dialog_checks", timer_and_dialog_checks))
+              ("lifecycle_checks", lifecycle_checks), ("timer_and_dialog_checks", timer_and_dialog_checks),
+              ("async_avatar_refresh_follow_checks", async_avatar_refresh_follow_checks))
     good = total = 0
     for name, func in groups:
         print(f"[{name}]")

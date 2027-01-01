@@ -51,6 +51,9 @@ def _clear_image_caches():
     settings_mod = sys.modules.get("qt_settings")
     if settings_mod is not None and hasattr(settings_mod, "clear_avatar_cache"):
         settings_mod.clear_avatar_cache()
+    esports_mod = sys.modules.get("qt_esports")
+    if esports_mod is not None and hasattr(esports_mod, "clear_avatar_cache"):
+        esports_mod.clear_avatar_cache()
 
 
 def _close_conn_quiet(conn):
