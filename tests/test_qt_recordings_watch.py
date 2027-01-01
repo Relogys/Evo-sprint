@@ -1022,11 +1022,152 @@ def watch_hardening_checks():
     return out
 
 
+def watch_bugfix_checks():
+    """验证 EventList 空态与 deleteLater、_show_folder 路径定位与回退、_export_pieces 异步导出与关闭忽略。"""
+    import subprocess
+    import threading
+    import time
+
+    import highlights
+    import shiboken6
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    out = {}
+    conn = seed(_TEMP / "qt-rec-watch-fix.db")
+    T.seed_recordings(conn)
+
+    # 1. EventList 空态保持父级且不弹孤立顶层窗 旧 EventRow 调用 deleteLater
+    ev_list = W.EventList(None, [{"t": 5.0, "kind": "kill", "id": "e1"}])
+    ev_list.show()
+    app.processEvents()
+    old_row = next(iter(ev_list.rows.values()))
+    ev_list.set_events([])
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    out["EventList 0 事件 empty 留在内部布局"] = (
+        ev_list.empty.parent() is ev_list.widget() and ev_list.isAncestorOf(ev_list.empty))
+    out["EventList 0 事件不产生孤立顶层窗"] = (
+        (not ev_list.empty.isWindow()) and (ev_list.empty not in app.topLevelWidgets())
+        and ev_list.empty.isVisible())
+    out["EventList 移除旧行调用 deleteLater"] = not shiboken6.isValid(old_row)
+    ev_list.close()
+    ev_list.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+
+    # 2. _show_folder Windows explorer /select 与非 Windows 父目录定位及缺失文件回退
+    folder = panel_recordings.folder()
+    stems = sorted(str(one.relative_to(folder).with_suffix("")).replace("\\", "/") for one in folder.glob("*/*.mp4"))
+    data = W.load_watch(stems[0], conn)
+    mp4 = pathlib.Path(data["video"])
+    page = W.RecWatchPage(None, dict(data, edit=dict(EDIT)), conn)
+    page.resize(1100, 760)
+    page.show()
+    app.processEvents()
+
+    calls = []
+    real_popen = subprocess.Popen
+    real_os_name = os.name
+    try:
+        subprocess.Popen = lambda cmd, *a, **k: calls.append(list(cmd))
+        os.name = "nt"
+        ok_nt = page._show_folder()
+        out["_show_folder Windows 调 explorer /select"] = (
+            ok_nt and calls[-1:] == [["explorer", "/select,", os.path.normpath(str(mp4))]])
+
+        os.name = "posix"
+        ok_posix = page._show_folder()
+        out["_show_folder 非 Windows 打开父目录"] = (
+            ok_posix and calls[-1:] == [["xdg-open", os.path.dirname(os.path.normpath(str(mp4)))]])
+
+        missing = mp4.parent / "missing_video_check.mp4"
+        page._data["video"] = str(missing)
+        os.name = "nt"
+        ok_fb = page._show_folder()
+        out["_show_folder 文件缺失回退父目录并提示"] = (
+            ok_fb and calls[-1:] == [["explorer", str(mp4.parent)]]
+            and bool(page.folder_btn.toolTip()))
+    finally:
+        subprocess.Popen = real_popen
+        os.name = real_os_name
+        page._data["video"] = str(mp4)
+
+    # 3. _export_pieces 后台线程执行 不阻塞主线程 禁重复点击 完成后回主线程更新
+    gate = threading.Event()
+    entered = threading.Event()
+    worker_tids = []
+    real_save = highlights.save_edit
+    real_ffmpeg = panel_recordings._ffmpeg
+
+    def _fake_save(ffmpeg, path, pieces, log=None):
+        worker_tids.append(threading.current_thread().ident)
+        entered.set()
+        gate.wait(timeout=2.0)
+        raise highlights.HighlightError("测试导出失败")
+
+    try:
+        panel_recordings._ffmpeg = lambda: "ffmpeg"
+        highlights.save_edit = _fake_save
+        page._set_right(1)
+        app.processEvents()
+        t0 = time.monotonic()
+        res = page._export_pieces("[[60.0, 120.0]]")
+        elapsed = time.monotonic() - t0
+        started_bg = entered.wait(timeout=1.5)
+        app.processEvents()
+        dup = page._export_pieces("[[60.0, 120.0]]")
+        btn = page.editor.tools["export"]
+        out["_export_pieces 不阻塞主线程"] = (
+            started_bg and elapsed < 0.5 and res.get("pending") is True)
+        out["_export_pieces 在后台线程跑 save_edit"] = (
+            bool(worker_tids) and worker_tids[-1] != threading.main_thread().ident)
+        out["_export_pieces 导出中禁按钮并拒重复点击"] = (
+            (not btn.isEnabled()) and dup == {"ok": False, "busy": True})
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        while getattr(page, "_exporting", False) and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        app.processEvents()
+        out["_export_pieces 失败回调主线程写错误并恢复按钮"] = (
+            btn.isEnabled() and "测试导出失败" in page.editor.error.text())
+
+        # 导出中关闭页面需忽略迟到回调
+        gate2 = threading.Event()
+        entered2 = threading.Event()
+
+        def _fake_save_late(ffmpeg, path, pieces, log=None):
+            entered2.set()
+            gate2.wait(timeout=2.0)
+            raise highlights.HighlightError("迟到错误不应写入")
+
+        highlights.save_edit = _fake_save_late
+        page.editor.fail("")
+        page._export_pieces("[[60.0, 120.0]]")
+        entered2.wait(timeout=1.5)
+        page.close()
+        app.processEvents()
+        gate2.set()
+        time.sleep(0.05)
+        app.processEvents()
+        out["_export_pieces 关闭页面忽略迟到回调"] = "迟到错误不应写入" not in page.editor.error.text()
+    finally:
+        gate.set()
+        highlights.save_edit = real_save
+        panel_recordings._ffmpeg = real_ffmpeg
+        if shiboken6.isValid(page):
+            app.removeEventFilter(page._io_keys)
+            page.deleteLater()
+            app.processEvents()
+    return out
+
+
 groups = (("gap_tooltip_checks", gap_tooltip_checks), ("text_checks", text_checks), ("page_checks", page_checks), ("copy_checks", copy_checks),
           ("tag_checks", tag_checks), ("merge_checks", merge_checks), ("waveform_checks", waveform_checks),
           ("io_checks", io_checks), ("seek_checks", seek_checks),
           ("audio_output_checks", audio_output_checks), ("player_seek_and_wf_checks", player_seek_and_wf_checks),
-          ("watch_hardening_checks", watch_hardening_checks))
+          ("watch_hardening_checks", watch_hardening_checks),
+          ("watch_bugfix_checks", watch_bugfix_checks))
 def main():
     good = total = 0
     for name, func in groups:

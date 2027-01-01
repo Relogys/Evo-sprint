@@ -144,6 +144,86 @@ def sort_checks(out):
     out["kda 那一格排完记的键是 kda（不是 kills）"] = model.sort_state() == ("kda", False)
 
 
+def view_sort_missing_checks(out):
+    """视图行含缺失占位符时全部列升降序不抛 TypeError 且顺序正确"""
+    import panel_rows
+
+    def make_view(mid, **fields):
+        base = {
+            "match_id": mid, "favorite": 0, "player_name": "沐星", "placement": None,
+            "ended_at": None, "mode": "ranked", "map": "World's Edge", "legend": "Wraith",
+            "kills": None, "assists": None, "knockdowns": None, "participation": None,
+            "damage": None, "survival_time": None, "revives": None, "respawns": None,
+            "squad_kills": None, "rp_delta": None, "rp_source": None, "needs_review": 0,
+            "review_note": None, "evidence_path": None,
+        }
+        base.update(fields)
+        return panel_rows.view(base)
+
+    views = [
+        make_view(1, placement=10, ended_at="2026-11-01 20:00:00", kills=5, damage=1200,
+                  survival_time=754, rp_delta=42),
+        make_view(2, placement=None, ended_at=None, kills=None, damage=None,
+                  survival_time=None, rp_delta=None),
+        make_view(3, placement=5, ended_at="2026-11-03 18:00:00", kills=0, damage=0,
+                  survival_time=309, rp_delta=-7),
+        make_view(4, placement=1, ended_at="2026-11-02 19:00:00", kills=12, damage=2400,
+                  survival_time=0, rp_delta=0),
+    ]
+
+    def run_order(key):
+        m = qt_model.MatchModel()
+        m.set_rows(views)
+        try:
+            m.sort_by(key, descending=True)
+            desc_ids = [r["id"] for r in m.rows()]
+            m.sort_by(key, descending=True)
+            asc_ids = [r["id"] for r in m.rows()]
+            return desc_ids, asc_ids
+        except Exception:
+            return None, None
+
+    d_dmg, a_dmg = run_order("damage")
+    out["视图行伤害含缺失升降序不抛 TypeError 且顺序正确"] = (
+        d_dmg == [4, 1, 3, 2] and a_dmg == [2, 3, 1, 4])
+
+    d_rp, a_rp = run_order("rp_delta")
+    out["视图行 RP 含缺失升降序不抛 TypeError 且顺序正确"] = (
+        d_rp == [1, 4, 3, 2] and a_rp == [2, 3, 4, 1])
+
+    d_kda, a_kda = run_order("kda")
+    out["视图行 KDA 含缺失升降序不抛 TypeError 且顺序正确"] = (
+        d_kda == [4, 1, 3, 2] and a_kda == [2, 3, 1, 4])
+
+    d_pl, a_pl = run_order("placement")
+    out["视图行名次按数值排序不按 badge 字符串排"] = (
+        d_pl == [1, 3, 4, 2] and a_pl == [2, 4, 3, 1])
+
+    d_time, a_time = run_order("ended_at")
+    out["视图行时间列含缺失升降序正确"] = (
+        d_time == [3, 4, 1, 2] and a_time == [2, 1, 4, 3])
+
+    d_surv, a_surv = run_order("survival_time")
+    out["视图行生存时长按真实秒数升降序正确"] = (
+        d_surv == [1, 3, 4, 2] and a_surv == [2, 4, 3, 1])
+
+    empty_ok = True
+    try:
+        empty_model = qt_model.MatchModel()
+        empty_model.set_rows([])
+        for col_key in ("placement", "ended_at", "kda", "damage", "survival_time", "rp_delta"):
+            empty_model.sort_by(col_key, descending=True)
+            empty_model.sort_by(col_key, descending=True)
+        all_missing = qt_model.MatchModel()
+        all_missing.set_rows([make_view(10), make_view(11)])
+        for col_key in ("placement", "ended_at", "kda", "damage", "survival_time", "rp_delta"):
+            all_missing.sort_by(col_key, descending=True)
+            all_missing.sort_by(col_key, descending=True)
+    except Exception:
+        empty_ok = False
+    out["空列表与全缺失列排序均不抛异常"] = empty_ok
+
+
 def accounts_checks(out, db_path):
     """accounts_view：没有账号时不分；有账号时看数量。"""
     conn = storage.connect(str(db_path))
@@ -280,6 +360,7 @@ def main():
     page_checks(conn, checks)
     option_checks(conn, checks)
     sort_checks(checks)
+    view_sort_missing_checks(checks)
     accounts_checks(checks, db_path)
     page_ui_checks(checks)
     aria_checks(checks, page_ui_checks._page)

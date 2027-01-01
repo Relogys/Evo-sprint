@@ -1,13 +1,17 @@
-"""工具脚本编码与系统文件夹查询（tools/install.py、tools/build.py、tools/build_ffmpeg.py）：
+"""工具脚本编码与系统文件夹查询（tools/install.py、tools/build.py、tools/build_ffmpeg.py、tools/qt_audit.py、tools/evo_fixture.py、tests/run_all.py、code/evo_usage.py）：
 - install.special_folder 用 SHGetKnownFolderPath 查 Desktop / Programs，不走 PowerShell，保留中文路径，成功后释放指针，不支持的名字抛 ValueError
 - install.make_shortcut 和 build_ffmpeg.self_check 的 PowerShell / 子进程命令显式传 encoding="utf-8" 与 errors="replace"（2026-12-19 第 48 轮：build.get_webview2_setup 那半边跟着 webview2.py 一起删了）
 - build_ffmpeg.self_check 显式传 encoding="utf-8" 与 errors="replace"
 - build.add_ffmpeg 在打包前强制校验 dist/ffmpeg/evo_sources.json 源码指纹与 build_ffmpeg.self_check 能力自检
+- run_all.main 在 syntax_gate 失败时返回 False（入口退出码非 0）且安全防护无 reconfigure 的 stdout
+- evo_usage.OWN_PROCESSES 全部小写并包含 qtwebengineprocess.exe，own_descendants 正确命中大小写进程名
+- qt_audit.heal_fixture 子进程显式传 UTF-8 与 PYTHONIOENCODING，evo_fixture.main 入口安全配置 stdout UTF-8
 
 运行：python tests/test_tools_encoding.py
 """
 
 import ctypes
+import io
 import json
 import shutil
 import subprocess
@@ -277,13 +281,140 @@ def test_build_ffmpeg_packaging_guard(build, build_ffmpeg):
     })
 
 
+def test_run_all_syntax_gate_exit_code():
+    """契约 4：tests/run_all.py 语法闸失败时 main() 返回 False 且入口退出码为 1。"""
+    tests_dir = str(ROOT / "tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import run_all
+
+    class _ReconfigStream(io.StringIO):
+        def reconfigure(self, **kwargs):
+            pass
+
+    fake_bad = [("code/broken.py", 1, 0, "def (")]
+    with mock.patch.object(run_all, "syntax_gate", return_value=fake_bad), \
+            mock.patch.object(sys, "stdout", _ReconfigStream()):
+        res_with_reconfig = run_all.main(argv=[])
+    exit_code = 0 if res_with_reconfig else 1
+
+    stringio_ok = False
+    try:
+        with mock.patch.object(run_all, "syntax_gate", return_value=fake_bad), \
+                mock.patch.object(sys, "stdout", io.StringIO()):
+            res_stringio = run_all.main(argv=[])
+        stringio_ok = res_stringio is False
+    except AttributeError:
+        stringio_ok = False
+
+    return _report({
+        "run_all.main 在 syntax_gate 失败时返回 False 且入口退出码为 1":
+            res_with_reconfig is False and exit_code == 1,
+        "run_all.main 在 sys.stdout 为 StringIO 无 reconfigure 时不抛 AttributeError":
+            stringio_ok,
+    })
+
+
+def test_evo_usage_own_processes_lowercase():
+    """契约 5：code/evo_usage.OWN_PROCESSES 全部小写且包含 qtwebengineprocess.exe 并正确匹配快照。"""
+    code_dir = str(ROOT / "code")
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
+    with ExitStack() as stack:
+        if sys.platform != "win32":
+            # 非 Windows 环境仅在导入时补齐系统依赖桩 避免测试无法脱离 Windows 复核
+            stack.enter_context(mock.patch.object(ctypes, "WinDLL", create=True, return_value=mock.MagicMock()))
+            stack.enter_context(mock.patch.dict(sys.modules, {"winreg": mock.MagicMock()}))
+        import evo_usage
+        import process_info
+
+    all_lower = all(name == name.lower() for name in evo_usage.OWN_PROCESSES)
+    has_webengine = "qtwebengineprocess.exe" in evo_usage.OWN_PROCESSES
+    Proc = process_info.Proc
+    procs = {
+        10: Proc(10, 1, "evo.exe", 100, 0.0, 20.0),
+        11: Proc(11, 10, "qtwebengineprocess.exe", 110, 0.0, 30.0),
+        12: Proc(12, 10, "QtWebEngineProcess.exe", 120, 0.0, 30.0),
+        13: Proc(13, 10, "chrome.exe", 130, 0.0, 30.0),
+    }
+    desc = evo_usage.own_descendants(procs, 10, exe_path=None)
+
+    return _report({
+        "evo_usage.OWN_PROCESSES 全部为小写且包含 qtwebengineprocess.exe":
+            all_lower and has_webengine,
+        "evo_usage.own_descendants 同时命中全小写与混合大小写 QtWebEngineProcess 并排除外部浏览器":
+            desc == {10, 11, 12},
+    })
+
+
+def test_qt_audit_and_evo_fixture_utf8():
+    """契约 6：tools/qt_audit.py 子进程调用与 tools/evo_fixture.py 标准输出均显式配置 UTF-8。"""
+    import evo_fixture
+    import qt_audit
+
+    class _SpyStream(io.StringIO):
+        def __init__(self):
+            super().__init__()
+            self.reconfig_calls = []
+
+        def reconfigure(self, **kwargs):
+            self.reconfig_calls.append(kwargs)
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        fake_done = subprocess.CompletedProcess(
+            args=[sys.executable],
+            returncode=0,
+            stdout="  ✓ evo.db：20 局\n",
+            stderr="",
+        )
+        with mock.patch.object(evo_fixture, "report", return_value=[("evo.db", "没有", True)]), \
+                mock.patch.object(subprocess, "run", return_value=fake_done) as mock_run:
+            qt_audit.heal_fixture(tmp)
+            run_kwargs = mock_run.call_args.kwargs if mock_run.call_args else {}
+
+        spy_out = _SpyStream()
+        spy_err = _SpyStream()
+        with mock.patch.object(sys, "stdout", spy_out), \
+                mock.patch.object(sys, "stderr", spy_err):
+            evo_fixture.main(["--dir", str(tmp), "--check"])
+
+        plain_out = io.StringIO()
+        stringio_ok = False
+        try:
+            with mock.patch.object(sys, "stdout", plain_out), \
+                    mock.patch.object(sys, "stderr", io.StringIO()):
+                evo_fixture.main(["--dir", str(tmp), "--check"])
+            stringio_ok = "✗" in plain_out.getvalue()
+        except AttributeError:
+            stringio_ok = False
+
+    return _report({
+        "qt_audit.heal_fixture 的 subprocess.run 显式传 encoding='utf-8'、errors='replace' 与 PYTHONIOENCODING":
+            run_kwargs.get("text") is True
+            and run_kwargs.get("encoding") == "utf-8"
+            and run_kwargs.get("errors") == "replace"
+            and (run_kwargs.get("env") or {}).get("PYTHONIOENCODING") == "utf-8",
+        "evo_fixture.main 入口对支持 reconfigure 的 stdout 显式设置 UTF-8 replace":
+            any(
+                c.get("encoding") == "utf-8" and c.get("errors") == "replace"
+                for c in spy_out.reconfig_calls
+            ),
+        "evo_fixture.main 在 sys.stdout 为 StringIO 无 reconfigure 时正常输出不抛 AttributeError":
+            stringio_ok,
+    })
+
+
 def main():
     print("工具脚本编码与系统文件夹查询")
     install, build, build_ffmpeg = _import_tools()
     ok1 = test_install_known_folders_and_shortcut(install)
     ok2 = test_build_and_ffmpeg_utf8(build, build_ffmpeg)
     ok3 = test_build_ffmpeg_packaging_guard(build, build_ffmpeg)
-    return ok1 and ok2 and ok3
+    ok4 = test_run_all_syntax_gate_exit_code()
+    ok5 = test_evo_usage_own_processes_lowercase()
+    ok6 = test_qt_audit_and_evo_fixture_utf8()
+    return ok1 and ok2 and ok3 and ok4 and ok5 and ok6
 
 
 if __name__ == "__main__":

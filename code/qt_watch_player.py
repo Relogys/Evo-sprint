@@ -72,6 +72,7 @@ class IconBtn(QToolButton):
 #: 「你选的清晰度和音量」记在这两个键里（网页那边是窗口缓存 `webview\`，PRIVACY.md 第二节）
 VOLUME_KEY = "watch_volume"
 QUALITY_KEY = "watch_quality"
+DANMAKU_KEY = "watch_danmaku"
 
 
 def saved_volume(default=VOLUME_DEFAULT):
@@ -118,6 +119,31 @@ def save_quality(qid):
         import app_settings
 
         app_settings.set_value(QUALITY_KEY, str(qid or ""))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def saved_danmaku():
+    """上次弹幕开关状态 默认开启"""
+    try:
+        import app_settings
+        from qt_watch import danmaku_on
+
+        got = app_settings.get(DANMAKU_KEY, None)
+        if isinstance(got, bool):
+            return got
+        return danmaku_on(None if got is None else str(got))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def save_danmaku(on_):
+    """持久化弹幕开关状态"""
+    try:
+        import app_settings
+
+        app_settings.set_value(DANMAKU_KEY, "1" if on_ else "0")
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -551,6 +577,8 @@ class StageCell(_T2, QFrame):
         if old is not player:
             self._row.addWidget(player)
         self._player = player
+        if hasattr(player, "set_danmaku_layer"):
+            player.set_danmaku_layer(self._layer)
         return player
 
     def set_chips(self, items):
@@ -699,7 +727,17 @@ class StageBox(_T2, QFrame):
         for index, cell in enumerate(self._cells):
             cell.index = index
         self._layout_cells()
+        self.sync_audio()
         self.asked_layout.emit(len(self._cells), self._grid)
+        return self
+
+    def sync_audio(self):
+        """遍历所有播放格 仅对焦点格取消静音 其余格一律静音"""
+        multi = len(self._cells) > 1
+        for cell in self._cells:
+            player = cell.player()
+            if player is not None and hasattr(player, "apply_mute"):
+                player.apply_mute(multi, cell.index, self._focus)
         return self
 
     def focus_cell(self, index):
@@ -708,6 +746,7 @@ class StageBox(_T2, QFrame):
             self._focus = index
             self._recent = [self._cells[index]] + [one for one in self._recent if one is not self._cells[index]]
             self._recent = self._recent[:4]
+            self.sync_audio()
             return True
         return False
 
@@ -785,11 +824,22 @@ class WatchPlayer(_T2, QFrame):
         self._menu = False
         self._look = False
         self.danmaku = bool(danmaku)
+        self._danmaku_on = saved_danmaku() if self.danmaku else False
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
         self.screen = _Screen(self)
         self.screen.setObjectName("evoWatchScreen")
+        parent_layer = parent.layer() if hasattr(parent, "layer") and callable(parent.layer) else None
+        if isinstance(parent_layer, DanmakuLayer):
+            self._layer = parent_layer
+            self._own_layer = False
+        elif self.danmaku:
+            self._layer = DanmakuLayer(self.screen)
+            self._own_layer = True
+        else:
+            self._layer = None
+            self._own_layer = False
         self.bar = PlayerBar(self.screen, danmaku=danmaku)
         # ⚠ 第 111 轮：**建好就把播放/暂停那一颗摆对**。
         # `PlayerBar.__init__` 是 `IconBtn("pause", play_text(False))`（假设「正在放」），
@@ -813,6 +863,11 @@ class WatchPlayer(_T2, QFrame):
         self.bar.asked_quality.connect(self.replay)
         self._look_panel = DanmakuLook(self.screen) if danmaku else None
         if danmaku:
+            from qt_watch import danmaku_text
+
+            self.bar.danmaku.set_label(danmaku_text(self._danmaku_on))
+            if self._layer is not None:
+                self._layer.setVisible(self._danmaku_on)
             self.bar.asked_danmaku.connect(self.toggle_danmaku)
             self.bar.asked_look.connect(self.toggle_look)
         self.screen.host = self
@@ -998,18 +1053,20 @@ class WatchPlayer(_T2, QFrame):
         return qt_watch_stream.play(self, one, slot=slot)
 
     def toggle_full(self, on=None):
-        """控制条那个 ⛶：这一格全屏。
-
-        网页那一档是模板 1184 `buildPlayer` 里的 `requestFullscreen()`。壳里 `screen`
-        是控制条底下那个子控件，`showFullScreen()` 会把它升成顶层全屏窗口、
-        `Esc` 自己退回来（Qt 内置），再 `showNormal()` + `show()` 还回版面里那一格。
-        """
-        want = (not self.screen.isFullScreen()) if on is None else bool(on)
+        """控制条那个 ⛶：对所属顶层窗口切换全屏 退出时恢复最大化或常规状态"""
+        win = self.window()
+        want = (not win.isFullScreen()) if on is None else bool(on)
         if want:
-            self.screen.showFullScreen()
+            if not win.isFullScreen():
+                self._full_prev_maximized = bool(win.isMaximized())
+            win.showFullScreen()
         else:
-            self.screen.showNormal()
-            self.screen.show()
+            was_maximized = bool(getattr(self, "_full_prev_maximized", False))
+            self._full_prev_maximized = False
+            if was_maximized:
+                win.showMaximized()
+            else:
+                win.showNormal()
         self.show_bar()
         return want
 
@@ -1090,11 +1147,33 @@ class WatchPlayer(_T2, QFrame):
             return None
         return qt_watch_stream.play(self, one, slot=slot, rate=str(qid))
 
-    def toggle_danmaku(self):
-        from qt_watch import danmaku_on, danmaku_text
+    def layer(self):
+        return self._layer
 
-        on_ = not danmaku_on("1")
+    def danmaku_enabled(self):
+        return bool(self._danmaku_on)
+
+    def set_danmaku_layer(self, layer):
+        if getattr(self, "_own_layer", False) and self._layer is not None and self._layer is not layer:
+            self._layer.setParent(None)
+            self._layer.deleteLater()
+        self._layer = layer
+        self._own_layer = False
+        if self._layer is not None:
+            self._layer.setVisible(bool(self._danmaku_on) if self.danmaku else False)
+        return self
+
+    def toggle_danmaku(self, on=None):
+        if not self.danmaku or self.bar.danmaku is None:
+            return self
+        from qt_watch import danmaku_text
+
+        on_ = (not self._danmaku_on) if on is None else bool(on)
+        self._danmaku_on = on_
         self.bar.danmaku.set_label(danmaku_text(on_))
+        if self._layer is not None:
+            self._layer.setVisible(on_)
+        save_danmaku(on_)
         return self
 
     def toggle_look(self, on=None):

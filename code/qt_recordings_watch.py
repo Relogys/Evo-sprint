@@ -18,12 +18,11 @@
 from __future__ import annotations
 
 import base64
-from pathlib import Path
 import threading
 import weakref
 
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
@@ -723,6 +722,8 @@ class RecWatchPage(_Themed, QWidget):
         self._wf_req = 0
         self._wf_cache = None        # 第 138 轮：抽回来的那份，剪辑轨的放大条也要（同一份）
         self._wf_got.connect(self._wf_deliver)
+        self._exporting = False
+        self._export_btn_text = None
         self._start_waveform()
         #: 第 139 轮：I / O 那两个键（`_recordings_watch_edit_keys.html:2-8`）——app 级
         #: 过滤器，焦点在哪个控件上都接得到（守卫在 `_IoKeys` 里）
@@ -770,10 +771,12 @@ class RecWatchPage(_Themed, QWidget):
 
     def _cancel_export(self):
         self._export_req = getattr(self, "_export_req", 0) + 1
+        self._exporting = False
         cancel = getattr(self, "_export_cancel", None)
         if cancel is not None:
             cancel.set()
             self._export_cancel = None
+        self._set_export_busy(False)
 
     def _stop_runtime(self):
         self._wf_req = getattr(self, "_wf_req", 0) + 1
@@ -831,12 +834,25 @@ class RecWatchPage(_Themed, QWidget):
         path = self._data.get("video")
         if not path:
             return False
+        mp4_path = os.path.normpath(str(path))
+        parent_dir = os.path.dirname(mp4_path)
         try:
-            if os.name == "nt":
-                # 此处有意为之 用 explorer /select 定位视频文件 避免 startfile 直接调播放器播放
-                subprocess.Popen(["explorer", "/select,", str(path)])     # noqa: S603, S607
+            if os.path.isfile(mp4_path):
+                if os.name == "nt":
+                    # 此处有意为之 用 explorer /select 定位视频文件 避免 startfile 直接调播放器播放
+                    subprocess.Popen(["explorer", "/select,", mp4_path])  # noqa: S603,S607
+                else:
+                    subprocess.Popen(["xdg-open", parent_dir])  # noqa: S603,S607
+                self.folder_btn.setToolTip("")
                 return True
-            subprocess.Popen(["xdg-open", str(Path(path).parent)])     # noqa: S603, S607
+            if not parent_dir or not os.path.isdir(parent_dir):
+                self.folder_btn.setToolTip("录像文件与所在目录均不存在")
+                return False
+            if os.name == "nt":
+                subprocess.Popen(["explorer", parent_dir])  # noqa: S603,S607
+            else:
+                subprocess.Popen(["xdg-open", parent_dir])  # noqa: S603,S607
+            self.folder_btn.setToolTip("录像文件不存在，已打开所在目录")
             return True
         except OSError:
             return False
@@ -1057,6 +1073,7 @@ class RecWatchPage(_Themed, QWidget):
         cur_id = str(item.get("id") or "")
         if cur_id and cur_id != prev_id:
             self._cancel_export()
+            self._export_btn_text = None
         if self._data.get("edit") and (self.editor is None or (cur_id and cur_id != prev_id)):
             if self.editor is not None:
                 self.right.removeWidget(self.editor)
@@ -1065,6 +1082,34 @@ class RecWatchPage(_Themed, QWidget):
             self._build_editor()
             self.apply_theme()
         return self
+
+    def _set_export_busy(self, busy):
+        editor = getattr(self, "editor", None)
+        if editor is None or not shiboken6.isValid(editor):
+            return
+        btn = (getattr(editor, "tools", None) or {}).get("export")
+        if btn is None or not shiboken6.isValid(btn):
+            return
+        if busy:
+            if self._export_btn_text is None and hasattr(btn, "text"):
+                self._export_btn_text = btn.text()
+            btn.setEnabled(False)
+            btn.setProperty("aria-busy", "true")
+            if hasattr(btn, "setText"):
+                import qt_clips as CL
+
+                btn.setText(CL.EDIT_EXPORT_BUSY)
+        else:
+            btn.setEnabled(True)
+            btn.setProperty("aria-busy", "false")
+            if self._export_btn_text is not None and hasattr(btn, "setText"):
+                btn.setText(self._export_btn_text)
+            self._export_btn_text = None
+
+    def _sync_export_busy(self):
+        # 此处有意为之 press_busy 同步返回后会恢复按钮 下一拍按导出态补锁防止重复点击
+        if getattr(self, "_exporting", False) and shiboken6.isValid(self):
+            self._set_export_busy(True)
 
     def _export_pieces(self, pieces_json):
         """导出那颗（网页 `_recordings_watch_edit_keys.html:77`：POST `/recordings/edit`
@@ -1078,6 +1123,8 @@ class RecWatchPage(_Themed, QWidget):
 
         import panel_recordings as PR
 
+        if getattr(self, "_exporting", False):
+            return {"ok": False, "busy": True}
         item = self._data.get("item") or {}
         rid = str(item.get("group") or item.get("id") or "")
         path = PR.resolve(rid) if rid else None
@@ -1089,9 +1136,14 @@ class RecWatchPage(_Themed, QWidget):
             pieces = None
         ffmpeg = PR._ffmpeg()
         self._cancel_export()
+        self._exporting = True
         req = self._export_req
         cancel = threading.Event()
         self._export_cancel = cancel
+        if self.editor is not None and shiboken6.isValid(self.editor):
+            self.editor.fail("")
+        self._set_export_busy(True)
+        QTimer.singleShot(0, self, self._sync_export_busy)
 
         def _deliver(done_req, out, err):
             if cancel.is_set() or not shiboken6.isValid(self):
@@ -1108,6 +1160,8 @@ class RecWatchPage(_Themed, QWidget):
     def _on_export_done(self, req, out, err):
         if self._closed or req != self._export_req or not shiboken6.isValid(self):
             return
+        self._exporting = False
+        self._set_export_busy(False)
         if err:
             self._export_fail(err)
             return

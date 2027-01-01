@@ -65,7 +65,7 @@ from PySide6.QtCore import (QAbstractItemModel, QModelIndex, QObject, QRectF, QR
                             Signal)
 from PySide6.QtCore import QEvent
 from PySide6.QtGui import QColor, QFont, QPen, QImage, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox, QDateEdit, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QComboBox, QDateEdit, QDialog,
                                QFileDialog, QFrame, QHBoxLayout, QLabel, QListView, QMenu, QMessageBox, QPushButton,
                                QSizePolicy, QSpinBox, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
 from PySide6.QtCore import QDate
@@ -431,12 +431,18 @@ def claim_confirm(count):
 def account_choices(conn):
     """认领那一栏下拉里的账号（`:80-84` 那个 select）。拿不到就当空（那条横幅本来也不出）。"""
     out = []
+    rows = []
     try:
-        import game_accounts
+        import panel_common
 
-        rows = game_accounts.list_accounts(conn) or []
+        rows = (panel_common.account_view(conn) or {}).get("accounts") or []
     except Exception:  # noqa: BLE001
-        rows = []
+        try:
+            import game_accounts
+
+            rows = game_accounts.list_accounts(conn) or []
+        except Exception:  # noqa: BLE001
+            rows = []
     for one in rows:
         if isinstance(one, dict):
             key = one.get("id") or one.get("account_id") or one.get("db_name") or ""
@@ -1175,6 +1181,7 @@ class RangeDialog(QDialog):
             self.go.setText("删除")
             self.check.setText("查看会删掉什么")
             self.ids_label.setText("")
+            QTimer.singleShot(0, self, self.update)
             return
         self._cancel_preview()
         gen = self._preview_gen
@@ -1217,6 +1224,7 @@ class RangeDialog(QDialog):
         self.ids_label.setText("、".join(self.ids[:8]) + ("…" if len(self.ids) > 8 else "") if self.ids else "")
         self.go.setEnabled(bool(self.ids))
         self.go.setText("删除")
+        QTimer.singleShot(0, self, self.update)
 
     def _delete(self):
         start, end = self._span()
@@ -2462,13 +2470,14 @@ class RecordingsPage(_Themed, QWidget):
             return 0
         ids = [c.get("group") for c in unowned_cards(self._cards or []) if c.get("group")]
         if not ids:
+            self._note("没有待认领的未归属录像。")
             return 0
         try:
             import panel_common
             import panel_recordings as _pr
             import recording_accounts
 
-            view = panel_common.account_view(self._conn)
+            view = panel_common.account_view(self._conn) or {}
             accounts = view.get("accounts") or []
             target = next(
                 (a for a in accounts if selected_key is not None and str(a.get("id")) == str(selected_key)),
@@ -2496,13 +2505,15 @@ class RecordingsPage(_Themed, QWidget):
                 resolve_group_files=_pr.group_files,
                 resolver=resolver,
             )
-            if moved:
-                _pr._invalidate_entries_cache()
         except Exception as exc:  # noqa: BLE001
             self._note(f"没能认领：{exc}")
             return 0
+        if not moved:
+            self._note("没有待认领的未归属录像。")
+            return 0
+        _pr._invalidate_entries_cache()
         self.reload()
-        target_name = target.get("display_name") or target.get("name") or str(target.get("id") or "")
+        target_name = target.get("display_name") or target.get("name") or selected_name or str(target.get("id") or "")
         self._note(f"认领了 {moved} 局到 {target_name}")
         return moved
 

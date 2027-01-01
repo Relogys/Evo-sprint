@@ -226,7 +226,12 @@ class UnfavDialog(QDialog):
 
     def _pick(self, value):
         self.choice = value
-        self.done(2 if value == "watch" else 1)
+        if value == "cancel":
+            self.reject()
+        elif value == "watch":
+            self.done(2)
+        else:
+            self.accept()
 
 
 #: ⚠ 第 117 轮 `_favorite_note.html:7` 那颗 `#favorite-action` 的两个字
@@ -488,8 +493,14 @@ class MatchesPage(_Themed, QWidget):
 
     def _account_changed(self):
         """换了账号：账号那两维不在筛选栏上，条件重拼一遍、回第一页。"""
-        accounts, _picked, names = qt_model.accounts_view(self._conn)
+        accounts, _picked, _default_names = qt_model.accounts_view(self._conn)
         account_id = self.bar.account_id()
+        # 切到全部账号清空 names 切到具体账号取对应账号名
+        if account_id is None:
+            names = None
+        else:
+            picked = next((a for a in accounts if a["id"] == account_id), None)
+            names = picked.get("raw") if picked is not None else None
         self._query = self.bar.query(names=names, account_id=account_id).with_(offset=0)
         self.reload()
 
@@ -751,7 +762,7 @@ class MatchesPage(_Themed, QWidget):
         rows = self._views  # 显示行（model 里那一行就是它，展开时按 view 的 id 找）
         if text:
             # 校准行没有 legend / map（`_raw` 两种行都认）
-            rows = [r for r in self._rows
+            rows = [r for r in self._views
                     if text in str(_raw(r, "legend") or "").lower() or text in str(_raw(r, "map") or "").lower()]
         self.model.set_rows(rows)
         self._show_pager()
@@ -772,8 +783,10 @@ class MatchesPage(_Themed, QWidget):
 
     def _star_clicked(self, row):
         """点了名次那一格里的星星（网页那边是 `button[data-favorite]`）。"""
-        if 0 <= row < len(self._views):
-            self.toggle_star(self._views[row])
+        if 0 <= row < self.model.rowCount():
+            record = self.model.row_at(row)
+            if _raw(record, "id") is not None:
+                self.toggle_star(record)
 
     def toggle_star(self, view):
         """收藏 / 取消收藏这一局：翻转 → 有录像收藏的那一种要问一句 → 更新这一行 + 提示条。
@@ -789,10 +802,11 @@ class MatchesPage(_Themed, QWidget):
         if result.get("confirm") and not on:
             dialog = UnfavDialog(video, self)
             answer = dialog.exec()
-            if answer == 2:  # 先看录像：战绩收藏照样不写，只是把录像页开出来
-                self._note("已取消战绩收藏，先看录像", video)
+            if answer == 2 or dialog.choice == "watch":  # 先看录像不写库且不翻星标
+                self._note("战绩收藏暂未取消，先看录像", video)
                 self._watch_video(video)
-                self._flip_star(view, match_id, on)
+                return
+            if answer != int(QDialog.DialogCode.Accepted) or dialog.choice not in ("keep", "remove"):
                 return
             finish_favorite(self._conn, match_id, on, dialog.choice, video)
             if dialog.choice == "remove":
@@ -816,11 +830,20 @@ class MatchesPage(_Themed, QWidget):
     def _flip_star(self, view, match_id, on):
         """把这一行的 favorite 翻过来（不重新取数，免得选完排序和滚动位置都跳回第一页）。"""
         for index, item in enumerate(self._views):
-            if int(_raw(item, "id")) == match_id:
+            raw_id = _raw(item, "id")
+            if raw_id is not None and int(raw_id) == match_id:
                 item = dict(item)
                 item["favorite"] = on
                 self._views[index] = item
-                self.model.set_rows(self._views)
+                break
+        current = self.model.rows()
+        for index, item in enumerate(current):
+            raw_id = _raw(item, "id")
+            if raw_id is not None and int(raw_id) == match_id:
+                item = dict(item)
+                item["favorite"] = on
+                current[index] = item
+                self.model.set_rows(current)
                 break
         if str(self._open_id) == str(match_id):  # 展开的那张卡上那颗收藏按钮也要跟着换字
             self.expand(match_id, full=self.detail.full())

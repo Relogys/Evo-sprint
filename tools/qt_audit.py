@@ -435,8 +435,10 @@ def heal_fixture(root: Path) -> list:
     tool = Path(__file__).resolve().parent / "evo_fixture.py"
     print(f"  验收库缺 {len(missing)} 样：{'、'.join(missing)} → 子进程补一遍")
     try:
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
         done = subprocess.run([sys.executable, str(tool), "--dir", str(root), "--seed"],
-                              capture_output=True, text=True, timeout=600, check=False)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env=env, timeout=600, check=False)
         for line in (done.stdout or "").splitlines():
             if line.strip().startswith(("✓", "✗", "  ✓", "  ✗", "data/", "settings", "recordings", "evo.db",
                                         "feedback")):

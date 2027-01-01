@@ -7,15 +7,24 @@
      + stage_checks 多屏格子（1/2/3/4 格、四宫格、focus、换少了留谁、chips）
 """
 
+import ctypes
 import os
 import pathlib
 import sys
 import time
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "code"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import qt_guard  # noqa: F401  别弹浏览器（要赶在项目代码之前 import）
+
+if sys.platform != "win32":
+    if not hasattr(ctypes, "WinDLL"):
+        ctypes.WinDLL = mock.MagicMock(return_value=mock.MagicMock())
+    if not hasattr(ctypes, "WINFUNCTYPE"):
+        ctypes.WINFUNCTYPE = ctypes.CFUNCTYPE
+    sys.modules.setdefault("winreg", mock.MagicMock())
 
 
 import qt_watch as W  # noqa: E402
@@ -641,14 +650,102 @@ def danmaku_px_checks():
     return report()
 
 
+def watch_interaction_checks():
+    """多视角音频焦点静音、单格全屏切换与弹幕开关翻转契约测试。"""
+    reset()
+    from PySide6.QtWidgets import QVBoxLayout, QWidget  # noqa: PLC0415
+    import app_settings  # noqa: PLC0415
+
+    # 1. 多视角音频焦点独占：切换焦点后仅当前格非静音 其余格全部静音
+    box = P.StageBox()
+    box.set_layout(3, False)
+    players = []
+    for cell in box.cells():
+        pl = P.WatchPlayer(cell, danmaku=True)
+        cell.set_player(pl)
+        players.append(pl)
+    box.focus_cell(0)
+    ck("焦点 0 仅 0 号未静音", [pl.muted() for pl in players], [False, True, True])
+    box.focus_cell(1)
+    ck("焦点切到 1 旧格静音新格开声", [pl.muted() for pl in players], [True, False, True])
+    box.cells()[2].pick.click()
+    app.processEvents()
+    ck("点击格子按钮切到 2 仅 2 号未静音", [pl.muted() for pl in players], [True, True, False])
+
+    # 边界：全部全局静音时切换焦点不报错且维持静音
+    for pl in players:
+        pl.mute_all()
+    ck("全静音切焦点不报错", box.focus_cell(0), True)
+    ck("全静音切焦点后仍全静音", [pl.muted() for pl in players], [True, True, True])
+
+    # 边界：单路视频切换焦点不报错
+    single = P.StageBox()
+    single_p = P.WatchPlayer(single.cells()[0], danmaku=False)
+    single.cells()[0].set_player(single_p)
+    ck("单路切焦点不报错", single.focus_cell(0), True)
+    ck("单路保持未静音", single_p.muted(), False)
+
+    # 2. WatchPlayer.toggle_full 对顶层窗口切换全屏并恢复最大化/常规态
+    win = QWidget()
+    lay = QVBoxLayout(win)
+    fp = P.WatchPlayer(win, danmaku=False)
+    lay.addWidget(fp)
+    win.show()
+    app.processEvents()
+    ck("toggle_full 第一次进入全屏", fp.toggle_full(), True)
+    app.processEvents()
+    ck("顶层窗口已全屏", win.isFullScreen(), True)
+    ck("toggle_full 第二次退出全屏", fp.toggle_full(), False)
+    app.processEvents()
+    ck("顶层窗口已退出全屏", win.isFullScreen(), False)
+    win.showMaximized()
+    app.processEvents()
+    fp.toggle_full()
+    app.processEvents()
+    ck("最大化进全屏后窗口全屏", win.isFullScreen(), True)
+    fp.toggle_full()
+    app.processEvents()
+    ck("退出全屏恢复最大化", (win.isFullScreen(), win.isMaximized()), (False, True))
+    win.close()
+
+    # 3. WatchPlayer.toggle_danmaku 真实翻转状态、层可见性与配置项
+    real_get = app_settings.get
+    real_set = app_settings.set_value
+    store = {}
+    app_settings.get = lambda key, default=None: store.get(str(key), default)
+    app_settings.set_value = lambda key, value: store.__setitem__(str(key), value) or True
+    try:
+        cell = P.StageCell(0)
+        dp = P.WatchPlayer(cell, danmaku=True)
+        cell.set_player(dp)
+        cell.show()
+        app.processEvents()
+        ck("弹幕默认开启", (cell.layer().isVisible(), dp.bar.danmaku.toolTip()), (True, "关掉弹幕"))
+        dp.toggle_danmaku()
+        ck("第一次翻转关闭弹幕", (cell.layer().isVisible(), dp.bar.danmaku.toolTip(), store.get("watch_danmaku")),
+           (False, "打开弹幕", "0"))
+        dp.toggle_danmaku()
+        ck("第二次翻转重新开启弹幕", (cell.layer().isVisible(), dp.bar.danmaku.toolTip(), store.get("watch_danmaku")),
+           (True, "关掉弹幕", "1"))
+        cell.close()
+    finally:
+        app_settings.get = real_get
+        app_settings.set_value = real_set
+    return report()
+
+
 def main():
+    all_ok = True
     for name, func in (("logic_checks", logic_checks), ("bar_checks", bar_checks), ("stage_checks", stage_checks),
+                       ("watch_interaction_checks", watch_interaction_checks),
                        ("stream_checks", stream_checks), ("danmaku_px_checks", danmaku_px_checks)):
         print(f"[{name}]")
         func()
         print(f"  {report()}")
+        if _good != _total:
+            all_ok = False
     print(f"{_good} / {_total} 通过")
-    return _good == _total
+    return all_ok
 
 
 if __name__ == "__main__":
