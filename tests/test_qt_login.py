@@ -335,11 +335,207 @@ def lifecycle_checks():
     return report()
 
 
+def webengine_contract_checks():
+    """Red-on-base 契约测试：QNetworkCookie 方法调用、urlChanged 不清空页面、UA 写入 profile、取消关闭释放与 WA_DeleteOnClose。"""
+    import types
+    from PySide6.QtCore import QByteArray, Qt, Signal
+    from PySide6.QtNetwork import QNetworkCookie
+    from PySide6.QtWidgets import QWidget
+
+    reset()
+    cfg = L.login_config(login_window.PLATFORMS, "douyu")
+
+    class StubCookieStore:
+        def __init__(self):
+            self.callbacks = []
+            self.cleared = 0
+
+        class _Sig:
+            def __init__(self, store):
+                self._store = store
+
+            def connect(self, fn):
+                self._store.callbacks.append(fn)
+
+            def disconnect(self, fn):
+                if fn in self._store.callbacks:
+                    self._store.callbacks.remove(fn)
+
+        @property
+        def cookieAdded(self):
+            return self._Sig(self)
+
+        def clearAllCookies(self):
+            self.cleared += 1
+
+    class StubProfile:
+        def __init__(self, parent=None):
+            self.parent = parent
+            self.store = StubCookieStore()
+            self.user_agent = None
+            self.deleted = False
+
+        def cookieStore(self):
+            return self.store
+
+        def setHttpUserAgent(self, ua):
+            self.user_agent = ua
+
+        def deleteLater(self):
+            self.deleted = True
+
+    class StubPage:
+        def __init__(self, profile, parent=None):
+            self._profile = profile
+            self.parent = parent
+            self.html_calls = []
+            self.bad_ua_calls = []
+            self.deleted = False
+
+        def profile(self):
+            return self._profile
+
+        def setHtml(self, html):
+            self.html_calls.append(html)
+
+        def setUserAgent(self, ua):
+            self.bad_ua_calls.append(ua)
+
+        def deleteLater(self):
+            self.deleted = True
+
+    class StubWebEngineView(QWidget):
+        urlChanged = Signal(str)
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._page = None
+            self.html_calls = []
+            self.urls = []
+            self.stopped = 0
+
+        def setPage(self, page):
+            self._page = page
+
+        def page(self):
+            return self._page
+
+        def setHtml(self, html):
+            self.html_calls.append(html)
+
+        def setUrl(self, url):
+            self.urls.append(url)
+            self.urlChanged.emit(str(url))
+
+        def stop(self):
+            self.stopped += 1
+
+    class MethodCookie:
+        def __init__(self, name, value, domain):
+            self._name = name
+            self._value = value
+            self._domain = domain
+
+        def name(self):
+            return self._name
+
+        def value(self):
+            return self._value
+
+        def domain(self):
+            return self._domain
+
+    core_mod = types.ModuleType("PySide6.QtWebEngineCore")
+    core_mod.QWebEnginePage = StubPage
+    core_mod.QWebEngineProfile = StubProfile
+    core_mod.QWebEngineUrlRequestInterceptor = object
+    widgets_mod = types.ModuleType("PySide6.QtWebEngineWidgets")
+    widgets_mod.QWebEngineView = StubWebEngineView
+
+    saved_core = sys.modules.get("PySide6.QtWebEngineCore")
+    saved_widgets = sys.modules.get("PySide6.QtWebEngineWidgets")
+    sys.modules["PySide6.QtWebEngineCore"] = core_mod
+    sys.modules["PySide6.QtWebEngineWidgets"] = widgets_mod
+    try:
+        box = L.LoginDialog(cfg, "http://127.0.0.1:5123/s", "tok")
+        view = box._view
+        profile = box._profile
+        page = view.page()
+
+        # 1. QNetworkCookie 与方法式桩 Cookie 解析
+        real_cookie = QNetworkCookie(b"acf_auth", b"tok_real")
+        real_cookie.setDomain(".douyu.com")
+        box._on_cookie(real_cookie)
+        ck("QNetworkCookie 方法调用解析成功", ("acf_auth", "tok_real") in box.cookies(), True)
+
+        qba_cookie = MethodCookie(QByteArray(b"dy_did"), QByteArray(b"did_123"), ".passport.douyu.com")
+        box._on_cookie(qba_cookie)
+        ck("方法式 QByteArray 桩 Cookie 解析成功", ("dy_did", "did_123") in box.cookies(), True)
+
+        other_cookie = QNetworkCookie(b"acf_auth", b"wrong")
+        other_cookie.setDomain(".evil.example")
+        box._on_cookie(other_cookie)
+        ck("非目标域名 QNetworkCookie 被拦截", ("acf_auth", "wrong") in box.cookies(), False)
+
+        # 2. start() 设置 profile.setHttpUserAgent 且 urlChanged 不调用 setHtml("")
+        box.start()
+        ck("start 写入 profile.setHttpUserAgent", profile.user_agent, cfg["user_agent"])
+        ck("start 不调用不存在的 page.setUserAgent", page.bad_ua_calls, [])
+        view.urlChanged.emit("https://passport.douyu.com/h5/login?step=2")
+        box._on_load()
+        ck("urlChanged 与 _on_load 不调用 view.setHtml('')", "" in view.html_calls, False)
+
+        # 3. cancelled() 关闭窗口、停止加载并释放 view/profile 引用
+        closed_events = []
+        box.asked_close.connect(lambda state: closed_events.append(state))
+        box.cancelled()
+        ck("cancelled 关闭弹窗", box.isVisible(), False)
+        ck("cancelled 仅发射一次 asked_close", closed_events, [L.STATE_IDLE])
+        ck("cancelled 停止视图加载", view.stopped >= 1, True)
+        ck("cancelled 释放 view 与 profile 引用", (box._view is None, box._profile is None), (True, True))
+
+        # 4. 关闭后延迟收到 Cookie 回调安全早退不抛 RuntimeError
+        before_cookies = list(box.cookies())
+        late_cookie = QNetworkCookie(b"late_key", b"late_val")
+        late_cookie.setDomain(".douyu.com")
+        late_err = None
+        try:
+            box._on_cookie(late_cookie)
+        except RuntimeError as exc:
+            late_err = exc
+        ck("关闭后延迟 Cookie 不抛 RuntimeError 且不追加",
+           (late_err is None, box.cookies() == before_cookies), (True, True))
+
+        # 5. open_login() 设置 WA_DeleteOnClose
+        saver = lambda text: True  # noqa: E731
+        L.close_login("douyu")
+        res = L.open_login(None, "douyu", "tok", cfg=login_window.PLATFORMS, saver=saver)
+        opened = L._OPEN.get("douyu")
+        ck("open_login 成功打开并设置 WA_DeleteOnClose",
+           (res.get("ok"), opened is not None and opened.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)),
+           (True, True))
+        if opened is not None:
+            opened.close()
+        L.close_login("douyu")
+        app.processEvents()
+    finally:
+        if saved_core is None:
+            sys.modules.pop("PySide6.QtWebEngineCore", None)
+        else:
+            sys.modules["PySide6.QtWebEngineCore"] = saved_core
+        if saved_widgets is None:
+            sys.modules.pop("PySide6.QtWebEngineWidgets", None)
+        else:
+            sys.modules["PySide6.QtWebEngineWidgets"] = saved_widgets
+    return report()
+
+
 def main():
     ok = True
     for name, func in (("logic_checks", logic_checks), ("dialog_checks", dialog_checks),
                        ("open_login_checks", open_login_checks), ("shell_checks", shell_checks),
-                       ("lifecycle_checks", lifecycle_checks)):
+                       ("lifecycle_checks", lifecycle_checks),
+                       ("webengine_contract_checks", webengine_contract_checks)):
         print(f"[{name}]")
         func()
         print(f"  {report()}")
