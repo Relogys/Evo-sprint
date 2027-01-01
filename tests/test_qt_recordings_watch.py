@@ -870,6 +870,158 @@ def player_seek_and_wf_checks():
     return out
 
 
+def watch_hardening_checks():
+    """验证 EventList 空态父级与行销毁、_show_folder 定位命令、_export_pieces 异步导出与关闭取消。"""
+    import subprocess  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+    import time as _time  # noqa: PLC0415
+    import shiboken6  # noqa: PLC0415
+    from PySide6.QtCore import QEvent  # noqa: PLC0415
+    import highlights  # noqa: PLC0415
+
+    out = {}
+    conn = seed(_TEMP / "qt-rec-watch-hardening.db")
+    T.seed_recordings(conn)
+    folder = panel_recordings.folder()
+    stem = sorted(str(one.relative_to(folder).with_suffix("")).replace("\\", "/")
+                  for one in folder.glob("*/*.mp4"))
+    data = W.load_watch(stem[0], conn)
+    item = dict(data.get("item") or {})
+    item.setdefault("black", False)
+
+    real_read = W.recording_waveform.read_cache
+    real_get = W.recording_waveform.get_waveform
+    W.recording_waveform.read_cache = lambda video, data_dir=None: None
+    W.recording_waveform.get_waveform = lambda *a, **k: {"ok": True, "step": 0.05, "duration": 30.0, "peaks": ""}
+    page = None
+    try:
+        page = W.RecWatchPage(None, dict(data, item=item, edit=dict(EDIT)), conn)
+        page.resize(1200, 800)
+        page.show()
+        app.processEvents()
+
+        # 1. EventList 空态不脱离父级，旧 EventRow 调用 deleteLater
+        page.events.set_events([{"t": 10.0, "kind": "kill", "id": "ev1"}])
+        app.processEvents()
+        old_row = page.events.rows.get("ev1")
+        page.events.set_events([])
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+        out["EventList 空态保持在宿主内且非顶层窗口"] = (
+            page.events.empty.parent() is page.events.widget()
+            and not page.events.empty.isWindow()
+            and not page.events.empty.isHidden()
+        )
+        out["EventList 旧 EventRow 已 deleteLater 释放"] = (
+            old_row is not None and not shiboken6.isValid(old_row)
+        )
+
+        # 2. _show_folder 定位文件而非直接播放 MP4
+        popen_calls = []
+        startfile_calls = []
+        real_popen = subprocess.Popen
+        real_os_name = os.name
+        real_startfile = getattr(os, "startfile", None)
+        try:
+            subprocess.Popen = lambda cmd, *a, **k: popen_calls.append(cmd)
+            os.startfile = lambda p: startfile_calls.append(p)
+            os.name = "nt"
+            ok_nt = page._show_folder()
+            os.name = "posix"
+            ok_posix = page._show_folder()
+        finally:
+            subprocess.Popen = real_popen
+            os.name = real_os_name
+            if real_startfile is None:
+                try:
+                    delattr(os, "startfile")
+                except AttributeError:
+                    pass
+            else:
+                os.startfile = real_startfile
+        video_path = pathlib.Path(data["video"])
+        out["_show_folder Windows 走 explorer /select 且不调 startfile"] = (
+            ok_nt is True
+            and not startfile_calls
+            and bool(popen_calls)
+            and popen_calls[0] == ["explorer", "/select,", str(video_path)]
+        )
+        out["_show_folder POSIX 打开父目录而非 mp4 文件"] = (
+            ok_posix is True
+            and len(popen_calls) >= 2
+            and popen_calls[1] == ["xdg-open", str(video_path.parent)]
+        )
+
+        # 3. _export_pieces 通过 QThreadPool 后台异步执行且页面关闭后忽略迟到信号
+        main_tid = threading.get_ident()
+        worker_tids = []
+        gate = threading.Event()
+        entered = threading.Event()
+        out_clip = video_path.with_name(video_path.stem + "_edit0.mp4")
+        out_clip.write_bytes(video_path.read_bytes())
+        out_clip.with_suffix(".json").write_text(
+            video_path.with_suffix(".json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        real_save_edit = highlights.save_edit
+        real_ffmpeg = panel_recordings._ffmpeg
+        try:
+            panel_recordings._ffmpeg = lambda: "ffmpeg"
+
+            def _fake_save_edit(ffmpeg, path, pieces, log=None):
+                worker_tids.append(threading.get_ident())
+                entered.set()
+                gate.wait(timeout=3.0)
+                return out_clip
+
+            highlights.save_edit = _fake_save_edit
+            res = page._export_pieces("[[60.0, 120.0]]")
+            out["_export_pieces 立即异步返回不阻塞主线程"] = (
+                isinstance(res, dict) and res.get("ok") is True and res.get("pending") is True
+            )
+            out["_export_pieces 在后台工作线程执行 save_edit"] = (
+                entered.wait(timeout=3.0) and bool(worker_tids) and worker_tids[0] != main_tid
+            )
+            gate.set()
+            deadline = _time.monotonic() + 3.0
+            while _time.monotonic() < deadline:
+                app.processEvents()
+                if str((page.data().get("item") or {}).get("id") or "").endswith(out_clip.stem):
+                    break
+                _time.sleep(0.01)
+            out["_export_pieces 完成后切回主线程并刷新到新剪辑"] = (
+                str((page.data().get("item") or {}).get("id") or "").endswith(out_clip.stem)
+            )
+
+            # 关闭后忽略迟到导出完成信号
+            gate.clear()
+            entered.clear()
+            page.set_data(dict(data, item=item, edit=dict(EDIT)))
+            app.processEvents()
+            page._export_pieces("[[60.0, 120.0]]")
+            entered.wait(timeout=3.0)
+            page.close()
+            app.processEvents()
+            gate.set()
+            _time.sleep(0.05)
+            app.processEvents()
+            out["_export_pieces 页面关闭后忽略迟到结果"] = (
+                not str((page.data().get("item") or {}).get("id") or "").endswith(out_clip.stem)
+            )
+        finally:
+            gate.set()
+            highlights.save_edit = real_save_edit
+            panel_recordings._ffmpeg = real_ffmpeg
+    finally:
+        W.recording_waveform.read_cache = real_read
+        W.recording_waveform.get_waveform = real_get
+        if page is not None and shiboken6.isValid(page):
+            app.removeEventFilter(page._io_keys)
+            page.deleteLater()
+            app.processEvents()
+    return out
+
+
 def watch_bugfix_checks():
     """验证 EventList 空态与 deleteLater、_show_folder 路径定位与回退、_export_pieces 异步导出与关闭忽略。"""
     import subprocess
@@ -1014,6 +1166,7 @@ groups = (("gap_tooltip_checks", gap_tooltip_checks), ("text_checks", text_check
           ("tag_checks", tag_checks), ("merge_checks", merge_checks), ("waveform_checks", waveform_checks),
           ("io_checks", io_checks), ("seek_checks", seek_checks),
           ("audio_output_checks", audio_output_checks), ("player_seek_and_wf_checks", player_seek_and_wf_checks),
+          ("watch_hardening_checks", watch_hardening_checks),
           ("watch_bugfix_checks", watch_bugfix_checks))
 def main():
     good = total = 0

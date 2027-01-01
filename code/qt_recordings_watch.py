@@ -22,7 +22,7 @@ import threading
 import weakref
 
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton,
                                QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
@@ -418,12 +418,13 @@ class EventList(_Themed, QScrollArea):
         self.setObjectName("evoRecEvents")
         self.setWidgetResizable(True)
         host = QWidget()
+        self._host = host
         self.setWidget(host)
         self.box = qt_layouts.WrapBox(spacing=8)
         host.setLayout(self.box)
         self._lead = dict(lead or {})
         # `:128-129` `{% else %}` 那一支：一个事件都没记下的时候说一句话（原来是空的）
-        self.empty = QLabel(no_events_text())
+        self.empty = QLabel(no_events_text(), host)
         self.empty.setObjectName("evoRecNoEvents")
         self.empty.setProperty("muted", True)
         self.empty.setWordWrap(True)
@@ -435,16 +436,17 @@ class EventList(_Themed, QScrollArea):
     def set_events(self, events=None, lead=None):
         if lead is not None:
             self._lead = dict(lead or {})
-        # 保留 self.empty 在布局内 避免 setParent(None) 后弹出孤立顶层窗
-        for idx in range(self.box.count() - 1, -1, -1):
-            item = self.box.itemAt(idx)
-            widget = item.widget() if item is not None else None
-            if widget is self.empty:
+        while self.box.count():
+            item = self.box.takeAt(0)
+            widget = item.widget()
+            if widget is None:
                 continue
-            self.box.takeAt(idx)
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
+            if widget is self.empty:
+                # 此处有意为之 保留空态宿主父级 避免 setParent(None) 后弹出独立顶层窗口
+                widget.hide()
+                continue
+            widget.setParent(None)
+            widget.deleteLater()
         self.rows = {}
         for one in (events or [])[:EVENT_ROWS]:
             if not isinstance(one, dict):
@@ -453,7 +455,13 @@ class EventList(_Themed, QScrollArea):
             row.asked_seek.connect(self.asked_seek.emit)
             self.box.addWidget(row)
             self.rows[one.get("id") or one.get("t")] = row
-        self.empty.setVisible(not self.rows)      # `recordings_watch.html:128` 那个 `{% else %}`
+        if not self.rows:
+            if self.empty.parent() is not self._host:
+                self.empty.setParent(self._host)
+            self.box.addWidget(self.empty)
+            self.empty.show()
+        else:
+            self.empty.hide()
         return len(self.rows)
 
     def sizeHint(self):
@@ -627,6 +635,36 @@ class _IoKeys(QObject):
         return True
 
 
+class _ExportTask(QRunnable):
+    """后台导出任务 承载 highlights.save_edit 避免阻塞主线程"""
+
+    def __init__(self, req, ffmpeg, path, pieces, cancel, deliver):
+        QRunnable.__init__(self)
+        self._req = req
+        self._ffmpeg = ffmpeg
+        self._path = path
+        self._pieces = pieces
+        self._cancel = cancel
+        self._deliver = deliver
+
+    def run(self):
+        import highlights
+
+        if self._cancel.is_set():
+            return
+        out = None
+        err = None
+        try:
+            out = highlights.save_edit(self._ffmpeg, self._path, self._pieces, log=lambda line: None)
+        except highlights.HighlightError as exc:
+            err = f"没剪成：{exc}"
+        except Exception as exc:  # noqa: BLE001
+            err = f"没剪成：{exc}"
+        if self._cancel.is_set():
+            return
+        self._deliver(self._req, out, err)
+
+
 class RecWatchPage(_Themed, QWidget):
     """整页。`asked_back` → 录像页。
 
@@ -646,13 +684,20 @@ class RecWatchPage(_Themed, QWidget):
     #: `QTimer.singleShot(0, …)`——**从后台线程调它，定时器建在调用线程的事件循环上**，
     #: 而那个线程没有循环，永远不触发（测试红了才看见）。Signal 排队才是正路
     _wf_got = Signal(object)
-    _export_done = Signal(object)
+    _export_done = Signal(int, object, object)
 
     def __init__(self, parent=None, data=None, conn=None):
         QWidget.__init__(self, parent if isinstance(parent, QWidget) else None)
         self.setObjectName("evoRecWatchPage")
         self._data = data or {}
         self._conn = conn
+        self._closed = False
+        self._export_req = 0
+        self._export_cancel = None
+        # 此处有意为之 单并发线程池串行化 FFmpeg 导出 避免重复点击并发写盘
+        self._export_pool = QThreadPool(self)
+        self._export_pool.setMaxThreadCount(1)
+        self._export_done.connect(self._on_export_done, Qt.ConnectionType.QueuedConnection)
         item = self._data.get("item") or {}
 
         root = QVBoxLayout(self)
@@ -677,10 +722,8 @@ class RecWatchPage(_Themed, QWidget):
         self._wf_req = 0
         self._wf_cache = None        # 第 138 轮：抽回来的那份，剪辑轨的放大条也要（同一份）
         self._wf_got.connect(self._wf_deliver)
-        self._export_req = 0
         self._exporting = False
         self._export_btn_text = None
-        self._export_done.connect(self._on_export_done)
         self._start_waveform()
         #: 第 139 轮：I / O 那两个键（`_recordings_watch_edit_keys.html:2-8`）——app 级
         #: 过滤器，焦点在哪个控件上都接得到（守卫在 `_IoKeys` 里）
@@ -726,11 +769,18 @@ class RecWatchPage(_Themed, QWidget):
         root.addLayout(body, 1)
         self._set_right(0)
 
-    def _stop_runtime(self):
-        self._wf_req = getattr(self, "_wf_req", 0) + 1
+    def _cancel_export(self):
         self._export_req = getattr(self, "_export_req", 0) + 1
         self._exporting = False
+        cancel = getattr(self, "_export_cancel", None)
+        if cancel is not None:
+            cancel.set()
+            self._export_cancel = None
         self._set_export_busy(False)
+
+    def _stop_runtime(self):
+        self._wf_req = getattr(self, "_wf_req", 0) + 1
+        self._cancel_export()
         player = getattr(self, "player", None)
         if player is not None:
             stop = getattr(player, "stop", None)
@@ -742,6 +792,7 @@ class RecWatchPage(_Themed, QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event):
+        self._closed = True
         self._stop_runtime()
         super().closeEvent(event)
 
@@ -788,6 +839,7 @@ class RecWatchPage(_Themed, QWidget):
         try:
             if os.path.isfile(mp4_path):
                 if os.name == "nt":
+                    # 此处有意为之 用 explorer /select 定位视频文件 避免 startfile 直接调播放器播放
                     subprocess.Popen(["explorer", "/select,", mp4_path])  # noqa: S603,S607
                 else:
                     subprocess.Popen(["xdg-open", parent_dir])  # noqa: S603,S607
@@ -1020,8 +1072,7 @@ class RecWatchPage(_Themed, QWidget):
         #: 壳里原来编辑器建一份用到老，上一支录像的段留在新一支的轨上
         cur_id = str(item.get("id") or "")
         if cur_id and cur_id != prev_id:
-            self._export_req = getattr(self, "_export_req", 0) + 1
-            self._exporting = False
+            self._cancel_export()
             self._export_btn_text = None
         if self._data.get("edit") and (self.editor is None or (cur_id and cur_id != prev_id)):
             if self.editor is not None:
@@ -1062,8 +1113,12 @@ class RecWatchPage(_Themed, QWidget):
 
     def _export_pieces(self, pieces_json):
         """导出那颗（网页 `_recordings_watch_edit_keys.html:77`：POST `/recordings/edit`
-        → `location.href` 跳新剪辑的播放页）。后台线程执行 `highlights.save_edit`，
-        通过 Signal 回到主线程更新完成或失败提示。"""
+        → `location.href` 跳新剪辑的播放页）。壳里没有 Flask：经单并发 `QThreadPool`
+        在后台执行 `highlights.save_edit`，完成后回主线程就地 `set_data` 到新剪辑。
+
+        ⚠ 第 150 轮：失败原来只回 `{"ok": False, "error": …}`——`asked_export` 是信号，
+        回给谁都没人接，**炸了静悄悄**（网页那边 catch 里 `fail(err.message)` 写在编辑器
+        错误行上）。现在失败就地写编辑器那一行。"""
         import json
 
         import panel_recordings as PR
@@ -1080,43 +1135,37 @@ class RecWatchPage(_Themed, QWidget):
         except ValueError:
             pieces = None
         ffmpeg = PR._ffmpeg()
+        self._cancel_export()
         self._exporting = True
-        self._export_req = getattr(self, "_export_req", 0) + 1
         req = self._export_req
+        cancel = threading.Event()
+        self._export_cancel = cancel
         if self.editor is not None and shiboken6.isValid(self.editor):
             self.editor.fail("")
         self._set_export_busy(True)
         QTimer.singleShot(0, self, self._sync_export_busy)
-        threading.Thread(target=self._export_worker, args=(req, ffmpeg, path, pieces),
-                         daemon=True, name="evo-export").start()
+
+        def _deliver(done_req, out, err):
+            if cancel.is_set() or not shiboken6.isValid(self):
+                return
+            try:
+                self._export_done.emit(done_req, out, err)
+            except RuntimeError:
+                pass
+
+        task = _ExportTask(req, ffmpeg, path, pieces, cancel, _deliver)
+        self._export_pool.start(task)
         return {"ok": True, "pending": True}
 
-    def _export_worker(self, req, ffmpeg, path, pieces):
-        import highlights
-
-        out = None
-        err = None
-        try:
-            out = highlights.save_edit(ffmpeg, path, pieces, log=lambda line: None)
-        except highlights.HighlightError as exc:
-            err = f"没剪成：{exc}"
-        except Exception as exc:  # noqa: BLE001
-            err = f"没剪成：{exc}"
-        if not shiboken6.isValid(self) or req != getattr(self, "_export_req", 0):
-            return
-        try:
-            self._export_done.emit((req, out, err))
-        except RuntimeError:
-            pass
-
-    def _on_export_done(self, payload):
-        req, out, err = payload
-        if not shiboken6.isValid(self) or req != getattr(self, "_export_req", 0):
+    def _on_export_done(self, req, out, err):
+        if self._closed or req != self._export_req or not shiboken6.isValid(self):
             return
         self._exporting = False
         self._set_export_busy(False)
         if err:
             self._export_fail(err)
+            return
+        if out is None:
             return
         import panel_recordings as PR
         import qt_recordings_watch as W

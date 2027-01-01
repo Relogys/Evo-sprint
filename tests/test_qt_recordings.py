@@ -922,6 +922,12 @@ def range_dialog_checks(page, out):
     out["删除键一开始是灰的"] = not dlg.go.isEnabled()
     #: `:617-620`：预览以后说明换成结果那句、那颗换「重新算」
     dlg._preview()
+    app = QApplication.instance()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and dlg.check.text() != "重新算":
+        if app is not None:
+            app.processEvents()
+        time.sleep(0.01)
     out["预览以后那颗换「重新算」 = :619"] = dlg.check.text() == "重新算"
     out["预览以后说明写结果 = :617"] = dlg.desc.text() and dlg.desc.text() != R.REC_RANGE_HINT
     #: `:601-604`：换了日期，算出来的作废、字全放回去
@@ -1604,6 +1610,180 @@ def view_checks(page, checks):
     app_settings.remove("rec_view")
 
 
+def hardening_checks(conn, checks):
+    """验证批量认领、收藏同步、缩略图 LRU 上限与 RangeDialog 异步预览（无 processEvents 且丢弃过期代际）。"""
+    import threading  # noqa: PLC0415
+    from PySide6.QtCore import QDate  # noqa: PLC0415
+    import game_accounts  # noqa: PLC0415
+    import panel_common  # noqa: PLC0415
+    import recording_accounts  # noqa: PLC0415
+
+    app = QApplication.instance() or QApplication([])
+    page = qt_recordings.RecordingsPage(conn, parent=None)
+    page.resize(1180, 820)
+    page.show()
+    app.processEvents()
+
+    # 1. _sync_controls 收藏状态不反向
+    def _checked_key(seg):
+        return next((k for k, b in zip(seg._keys, seg._buttons) if b.isChecked()), None)
+
+    page._query = qt_recordings.Query(favorites=True)
+    page._sync_controls()
+    checks["_sync_controls favorites=True 选中只看收藏"] = _checked_key(page.only) == "1"
+    page._query = qt_recordings.Query(favorites=False)
+    page._sync_controls()
+    checks["_sync_controls favorites=False 选中全部"] = _checked_key(page.only) == ""
+
+    # 2. _thumbs LRU 淘汰上限
+    delegate = page._delegate
+    delegate.clear_thumbs()
+    limit = getattr(qt_recordings, "THUMB_CACHE_MAX", None)
+    checks["RecordCardDelegate 定义了缩略图容量上限"] = isinstance(limit, int) and limit > 0
+    if isinstance(limit, int) and limit > 0:
+        old_limit = getattr(delegate, "_thumb_limit", limit)
+        delegate._thumb_limit = 3
+        try:
+            for i in range(4):
+                delegate.thumb({"id": f"lru/card_{i}"})
+                if i == 0:
+                    pass
+            # 插入 0,1,2,3 后上限 3 应淘汰 0
+            checks["_thumbs 超上限淘汰最旧键"] = (
+                len(delegate._thumbs) == 3 and "lru/card_0" not in delegate._thumbs
+            )
+            # 访问 card_1 提升活跃度，再插入 card_4 应淘汰 card_2
+            delegate.thumb({"id": "lru/card_1"})
+            delegate.thumb({"id": "lru/card_4"})
+            checks["_thumbs 命中提升后按 LRU 淘汰"] = (
+                len(delegate._thumbs) == 3
+                and "lru/card_1" in delegate._thumbs
+                and "lru/card_2" not in delegate._thumbs
+            )
+        finally:
+            delegate._thumb_limit = old_limit
+            delegate.clear_thumbs()
+    else:
+        checks["_thumbs 超上限淘汰最旧键"] = False
+        checks["_thumbs 命中提升后按 LRU 淘汰"] = False
+
+    # 3. _claim_all 传账号字典与 group_files 解析器
+    claimed_calls = []
+    real_question = QMessageBox.question
+    real_claim = recording_accounts.claim_groups
+    real_view = panel_common.account_view
+    real_list_accounts = game_accounts.list_accounts
+    fake_acct = {"id": 42, "name": "Alpha", "display_name": "Alpha", "identities": [], "raw": ["Alpha"]}
+    try:
+        QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
+        game_accounts.list_accounts = lambda _conn: [fake_acct]
+        panel_common.account_view = lambda _conn: {"accounts": [fake_acct], "current": fake_acct}
+
+        def _fake_claim(ids, target_account, *, folder, db_name=None, resolve_group_files, resolver=None, **kw):
+            claimed_calls.append({
+                "ids": list(ids),
+                "target": target_account,
+                "db_name": db_name,
+                "resolve": resolve_group_files,
+            })
+            return len(ids)
+
+        recording_accounts.claim_groups = _fake_claim
+        page._cards = [{"group": "2026-12/unowned_1"}]
+        page._meta = {"unowned_count": 1}
+        page.unowned_account.clear()
+        page._apply_unowned(page._meta)
+        moved = page._claim_all()
+        checks["_claim_all 传入账号字典而非字符串"] = (
+            moved == 1 and bool(claimed_calls) and isinstance(claimed_calls[0]["target"], dict)
+            and claimed_calls[0]["target"].get("id") == 42
+        )
+        checks["_claim_all 传入 panel_recordings.group_files 且 db_name 非连接 repr"] = (
+            bool(claimed_calls)
+            and claimed_calls[0]["resolve"] is panel_recordings.group_files
+            and "sqlite3.Connection" not in str(claimed_calls[0]["db_name"] or "")
+        )
+    finally:
+        QMessageBox.question = real_question
+        recording_accounts.claim_groups = real_claim
+        panel_common.account_view = real_view
+        game_accounts.list_accounts = real_list_accounts
+
+    # 4. RangeDialog._preview 异步 QThreadPool 执行、不调 processEvents、快速改日期丢弃过期代际
+    main_tid = threading.get_ident()
+    worker_tids = []
+    pe_calls = []
+    real_pe = app.processEvents
+    real_plan = qt_recordings.range_plan
+    dlg = qt_recordings.RangeDialog([{"group": "g1", "started": datetime.now()}], parent=page)
+    dlg.start.setDate(QDate.currentDate().addDays(-10))
+    dlg.end.setDate(QDate.currentDate())
+    first_entered = threading.Event()
+    first_gate = threading.Event()
+    second_done = threading.Event()
+    call_idx = [0]
+
+    def _fake_plan(cards, start, end):
+        worker_tids.append(threading.get_ident())
+        call_idx[0] += 1
+        idx = call_idx[0]
+        if idx == 1:
+            first_entered.set()
+            first_gate.wait(timeout=3.0)
+            return {"count": 99, "size": 999, "ids": ["stale_id"], "clips": 0, "aside": ""}
+        second_done.set()
+        return {"count": 1, "size": 1024, "ids": ["fresh_id"], "clips": 0, "aside": ""}
+
+    try:
+        qt_recordings.range_plan = _fake_plan
+        app.processEvents = lambda *a, **k: (pe_calls.append(True), real_pe(*a, **k))[1]
+        dlg._preview()
+        app.processEvents = real_pe
+        checks["RangeDialog._preview 不在主线程调用 processEvents"] = not pe_calls
+        checks["RangeDialog._preview 在工作线程计算 range_plan"] = (
+            first_entered.wait(timeout=3.0) and bool(worker_tids) and worker_tids[0] != main_tid
+        )
+        # 快速改日期并重新触发预览，旧代际结果后到应被丢弃
+        dlg.start.setDate(QDate.currentDate().addDays(-5))
+        dlg._preview()
+        second_done.wait(timeout=3.0)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and dlg.ids != ["fresh_id"]:
+            app.processEvents()
+            time.sleep(0.01)
+        first_gate.set()
+        time.sleep(0.05)
+        app.processEvents()
+        checks["RangeDialog 快速改日期仅应用最新代际结果"] = dlg.ids == ["fresh_id"]
+
+        # 关闭对话框后忽略迟到预览信号
+        close_entered = threading.Event()
+        close_gate = threading.Event()
+
+        def _late_plan(cards, start, end):
+            close_entered.set()
+            close_gate.wait(timeout=3.0)
+            return {"count": 1, "size": 512, "ids": ["late_after_close"], "clips": 0, "aside": ""}
+
+        qt_recordings.range_plan = _late_plan
+        dlg._preview()
+        close_entered.wait(timeout=3.0)
+        dlg.close()
+        app.processEvents()
+        close_gate.set()
+        time.sleep(0.05)
+        app.processEvents()
+        checks["RangeDialog 关闭后忽略迟到预览结果"] = dlg.ids != ["late_after_close"]
+    finally:
+        first_gate.set()
+        app.processEvents = real_pe
+        qt_recordings.range_plan = real_plan
+        dlg.close()
+        dlg.deleteLater()
+        page.deleteLater()
+        app.processEvents()
+
+
 def recordings_bugfix_checks(conn, page, checks):
     """验证 _claim_all 传参/文件解析/空提示、_sync_controls 收藏不反转、RangeDialog 无 processEvents 与 _thumbs LRU 上限。"""
     import collections
@@ -1635,8 +1815,13 @@ def recordings_bugfix_checks(conn, page, checks):
         dlg._preview()
     finally:
         app.processEvents = real_pe
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and dlg.check.text() != "重新算":
+        app.processEvents()
+        time.sleep(0.01)
     checks["RangeDialog._preview 不调 processEvents"] = (
         len(pe_calls) == 0 and dlg.check.text() == "重新算")
+    dlg.close()
     dlg.deleteLater()
 
     # 3. RecordCardDelegate._thumbs 有 OrderedDict LRU 上限
@@ -1735,6 +1920,7 @@ def main():
     window_checks(checks)
     bulk_esc_checks(page, checks)
     view_checks(page, checks)
+    hardening_checks(conn, checks)
     recordings_bugfix_checks(conn, page, checks)
 
     ok = report(checks)
