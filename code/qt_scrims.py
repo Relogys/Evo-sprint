@@ -19,6 +19,7 @@
 """
 
 from datetime import datetime, timedelta
+import weakref
 
 # ---------- 两个子页共用的（模板 16–35 行那几个空态和 banner）----------
 
@@ -381,6 +382,35 @@ def _parent(parent):
     return parent if isinstance(parent, QWidget) else None
 
 
+def _clear_layout(layout, extra=()):
+    """清空布局并释放旧控件 避免残留子项与内存泄漏。"""
+    seen = set()
+    if layout is not None:
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                seen.add(id(widget))
+                widget.setParent(None)
+                widget.deleteLater()
+    for widget in extra or ():
+        if widget is not None and id(widget) not in seen:
+            seen.add(id(widget))
+            widget.setParent(None)
+            widget.deleteLater()
+
+
+def _wk_num(text):
+    """解析周报单元格数字 供列头本地重排使用。"""
+    raw = str(text or "").strip().rstrip("%").replace(",", "")
+    if not raw or raw == DASH:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
 # ---------- 共用的几块（空态、banner、署名、那个小圆点）----------
 class LiveDot(QWidget):
     """`es-live-dot`：进行中那个会呼吸的小圆点（`.sc-event-top` 和 `.es-live-tag` 里都用）。"""
@@ -733,8 +763,15 @@ class ScrimChip(_T2):
         #: （current 等价，这条是复查；on 态由 ScrimPage picked 切）
         if self._one.get("on"):
             self.setAccessibleDescription("当前")
+        ref = weakref.ref(self)
+
+        def _press(_event, _ref=ref):
+            me = _ref()
+            if me is not None:
+                me.picked.emit(me.one_id())
+
         for widget in (self, self.name, self.sub):
-            widget.mousePressEvent = lambda event, mine=self: self.picked.emit(mine.one_id())
+            widget.mousePressEvent = _press
 
     def one_id(self):
         return self._one.get("id") or ""
@@ -1052,8 +1089,15 @@ class ScrimRow(_T2):
                 self._players.append(row)
         self.set_open(False)
         if self.players:
+            ref = weakref.ref(self)
+
+            def _press(_event, _ref=ref):
+                me = _ref()
+                if me is not None:
+                    me.toggle()
+
             for widget in (self, team):
-                widget.mousePressEvent = lambda event: self.toggle()
+                widget.mousePressEvent = _press
 
     def expanded(self):
         return bool(self._open)
@@ -1366,8 +1410,11 @@ class ScrimBoard(_Themed, QScrollArea):
             self._board = dict(board or {})
             self.name.setText(self._board.get("name") or "")
             self.caption = board_caption(self._board.get("name") or "")   # `:80` 那句读屏的 caption 跟着队名换
+        old_widgets = []
         for one in self.rows:
-            one.setParent(None)
+            old_widgets.extend(one.player_rows())
+            old_widgets.append(one)
+        _clear_layout(self.rows_box, old_widgets)
         self.rows = []
         for row in rows or []:
             line = ScrimRow(self, row, self._cols)
@@ -1505,8 +1552,7 @@ class ScrimPage(_Themed, QScrollArea):
         self.next_box.setVisible(bool(when))
         self.next_when.setText(next_text(when) if when else "")
         self.next_name.setText(str((when or {}).get("name") or ""))
-        for one in self.chips:
-            one.setParent(None)
+        _clear_layout(self.chips_box, self.chips)
         self.chips = []
         for item in got.get("events") or []:
             chip = ScrimChip(self, item)
@@ -1581,8 +1627,15 @@ class WkChip(_T2):
         self.count.setObjectName("evoWkChipCount")
         box.addWidget(self.count, 0)
         self.count.setVisible(self._one.get("games") is not None)
+        ref = weakref.ref(self)
+
+        def _press(_event, _ref=ref):
+            me = _ref()
+            if me is not None:
+                me.picked.emit(str(me._one.get("url") or ""))
+
         for widget in (self, self.name):
-            widget.mousePressEvent = lambda event: self.picked.emit(str(self._one.get("url") or ""))
+            widget.mousePressEvent = _press
         self.setProperty("on", bool(self._one.get("on")))
 
     def text(self):
@@ -1628,8 +1681,15 @@ class WkColHead(_T2):
         self.arrow.setObjectName("evoWkArrow")
         box.addWidget(self.arrow, 0)
         self.arrow.setVisible(bool(self._col.get("arrow")))
+        ref = weakref.ref(self)
+
+        def _press(_event, _ref=ref):
+            me = _ref()
+            if me is not None:
+                me.picked.emit(str(me._col.get("url") or ""))
+
         for widget in (self, self.label):
-            widget.mousePressEvent = lambda event: self.picked.emit(str(self._col.get("url") or ""))
+            widget.mousePressEvent = _press
         self.set_col(self._col)
 
     def text(self):
@@ -1772,6 +1832,9 @@ class WkRow(_T2):
 class WkBoard(_Themed, QScrollArea):
     """每周总结那个榜的 card（`.sc-board wk-board`）：标题 + 三排胶囊 + 列头 + 每行。"""
 
+    asked_filter = Signal(str, str)
+    asked_sort = Signal(str, str)
+
     def __init__(self, parent=None, view=None):
         QScrollArea.__init__(self, _parent(parent))
         self.setObjectName("evoWkBoard")
@@ -1851,8 +1914,7 @@ class WkBoard(_Themed, QScrollArea):
         self.tag.setText("本周进行中" if board.get("live") else "已结束")
         self.count.setText(f"更新于 {got['updated']}" if got.get("updated") else "")
         # 三排胶囊
-        for one in self.chips:
-            one.setParent(None)
+        _clear_layout(self._chips_box, self.chips)
         self.chips = []
         row_index = 0
         # ⚠ 第 85 轮：列号原来用 `len(self.chips)`（跨排累计），地图那排从第 3 列开始 ——
@@ -1862,13 +1924,14 @@ class WkBoard(_Themed, QScrollArea):
             col_index = 0
             for item in group:
                 chip = WkChip(self, item, kind)
+                value = str(item.get("key") or item.get("name") or item.get("label") or "")
+                chip.picked.connect(lambda _url="", k=kind, v=value: self._on_pick_filter(k, v))
                 self._chips_box.addWidget(chip, row_index, col_index)
                 col_index += 1
                 self.chips.append(chip)
             row_index += 1
         # 列头
-        for one in self.heads:
-            one.setParent(None)
+        _clear_layout(self._grid, list(getattr(self, "plain_heads", ())) + list(self.heads))
         self.heads = []
         self.plain_heads = []
         for index, (text, _name) in enumerate((("排名", "evoWkHeadRank"), (board.get("label", ""), "evoWkHeadTeam"))):
@@ -1879,12 +1942,13 @@ class WkBoard(_Themed, QScrollArea):
         cols = got.get("cols") or []
         for index, col in enumerate(cols):
             head = WkColHead(self, col)
+            col_key = str(col.get("key") or col.get("label") or index)
+            head.picked.connect(lambda _url="", ck=col_key: self._on_sort_col(ck))
             self._grid.addWidget(head, 0, 2 + index)
             self.heads.append(head)
         wk_layout(self._grid, len(cols))   # ⚠ 第 85 轮：列头和行各自一个 grid，列宽得是同一套
         rows = got.get("rows") or []
-        for one in self.rows:
-            one.setParent(None)
+        _clear_layout(self.rows_box, self.rows)
         self.rows = []
         for row in rows:
             line = WkRow(self, row, cols, key)
@@ -1897,6 +1961,93 @@ class WkBoard(_Themed, QScrollArea):
             wk_legend(board.get("label", ""), board.get("map", ""), got.get("minimum"), got.get("hidden"), key),
             wk_legend_extra(key)) if part))
         return len(self.rows)
+
+    def _on_pick_filter(self, kind, value):
+        """响应周报筛选芯片点击 更新选中态并刷新视图。"""
+        group_key = {"board": "boards", "map": "maps", "region": "regions"}.get(kind)
+        if not group_key:
+            return False
+        got = dict(self._view or {})
+        items = list(got.get(group_key) or [])
+        if not items:
+            return False
+        picked_item = None
+        new_items = []
+        for item in items:
+            cur_val = str(item.get("key") or item.get("name") or item.get("label") or "")
+            is_on = cur_val == value
+            updated_item = dict(item, on=is_on)
+            if is_on:
+                picked_item = updated_item
+            new_items.append(updated_item)
+        if picked_item is None:
+            return False
+        got[group_key] = new_items
+        board = dict(got.get("board") or {})
+        if kind == "board":
+            board["key"] = picked_item.get("key") or board.get("key") or "teams"
+            board["label"] = picked_item.get("label") or picked_item.get("name") or board.get("label") or ""
+        elif kind == "map":
+            board["map"] = picked_item.get("name") or board.get("map") or ""
+            if "games" in picked_item:
+                got["scope_games"] = picked_item.get("games")
+        elif kind == "region":
+            board["region"] = picked_item.get("name") or ""
+        got["board"] = board
+        self.set_view(got)
+        self.asked_filter.emit(kind, value)
+        return True
+
+    def _on_sort_col(self, col_key):
+        """响应周报列头点击 切换排序方向并重排当前行。"""
+        got = dict(self._view or {})
+        cols = list(got.get("cols") or [])
+        target_index = next(
+            (i for i, col in enumerate(cols) if str(col.get("key") or col.get("label") or i) == str(col_key)),
+            None,
+        )
+        if target_index is None:
+            return False
+        target_col = cols[target_index]
+        if target_col.get("on"):
+            direction = sort_flip(target_col.get("arrow") or "desc", False)
+        else:
+            direction = sort_default(bool(target_col.get("low")))
+        new_cols = []
+        for idx, col in enumerate(cols):
+            is_on = idx == target_index
+            new_cols.append(dict(
+                col,
+                on=is_on,
+                arrow=direction if is_on else None,
+                aria=sort_aria(is_on, direction),
+            ))
+        got["cols"] = new_cols
+        rows = list(got.get("rows") or [])
+        if rows:
+            present = []
+            missing = []
+            for row in rows:
+                cells = row.get("cells") or []
+                text = cells[target_index].get("text") if target_index < len(cells) else ""
+                num = _wk_num(text)
+                if num is None:
+                    missing.append(row)
+                else:
+                    present.append((num, row))
+            present.sort(key=lambda pair: pair[0], reverse=(direction == "desc"))
+            ordered = [row for _, row in present] + missing
+            new_rows = []
+            for rank_idx, row in enumerate(ordered, 1):
+                new_cells = [
+                    dict(cell, on=(ci == target_index))
+                    for ci, cell in enumerate(row.get("cells") or [])
+                ]
+                new_rows.append(dict(row, rank=rank_idx, cells=new_cells))
+            got["rows"] = new_rows
+        self.set_view(got)
+        self.asked_sort.emit(str(col_key), direction)
+        return True
 
     def apply_theme(self):
         colors = self.colors()
@@ -1928,6 +2079,9 @@ class WeeklyPage(_Themed, QScrollArea):
     """
 
     asked_retry = Signal()
+    asked_pick_week = Signal(str)
+    asked_filter = Signal(str, str)
+    asked_sort = Signal(str, str)
 
     def __init__(self, parent=None, view=None):
         QScrollArea.__init__(self, _parent(parent))
@@ -1970,6 +2124,8 @@ class WeeklyPage(_Themed, QScrollArea):
         self.weeks_host.setLayout(self.weeks_box)
         self._box.addWidget(self.weeks_host)
         self.board = WkBoard(self)
+        self.board.asked_filter.connect(self.asked_filter.emit)
+        self.board.asked_sort.connect(self.asked_sort.emit)
         self.board.setMinimumHeight(240)
         self._box.addWidget(self.board, 1)
         self.powered = Powered(self)
@@ -1997,18 +2153,43 @@ class WeeklyPage(_Themed, QScrollArea):
         self.banner.setVisible(state in ("info", "warn"))
         if state in ("info", "warn"):
             self.banner.set_state(state, got.get("fetched_text"), got.get("stale_for"))
-        for one in self.weeks:
-            one.setParent(None)
+        _clear_layout(self.weeks_box, self.weeks)
         self.weeks = []
         for item in got.get("weeks") or []:
             chip = ScrimChip(self, {"id": item.get("start") or "", "name": item.get("label") or "",
                                     "day": "", "weekday": week_sub_text(item), "games": item.get("games"),
                                     "on": item.get("on"), "live": item.get("live")})
+            chip.picked.connect(self._on_pick_week)
             self.weeks_box.addWidget(chip)
             self.weeks.append(chip)
         self.board.set_view(got)
         self.powered.set_url(got.get("powered_url") or POWERED_URL)
         return state
+
+    def _on_pick_week(self, week_start):
+        """响应周数芯片点击 更新选中周并刷新视图。"""
+        got = dict(self._view or {})
+        weeks = list(got.get("weeks") or [])
+        if not weeks:
+            return False
+        picked = None
+        new_weeks = []
+        for item in weeks:
+            is_on = str(item.get("start") or "") == str(week_start)
+            updated = dict(item, on=is_on)
+            if is_on:
+                picked = updated
+            new_weeks.append(updated)
+        if picked is None:
+            return False
+        got["weeks"] = new_weeks
+        board = dict(got.get("board") or {})
+        board["week"] = picked.get("label") or board.get("week") or ""
+        board["live"] = bool(picked.get("live"))
+        got["board"] = board
+        self.set_view(got)
+        self.asked_pick_week.emit(str(week_start))
+        return True
 
     def apply_theme(self):
         colors = self.colors()

@@ -289,7 +289,7 @@ def block_checks():
     out["**按结束录入**：关掉了"] = _si.active() is False
     out["两下都重取了一遍模式"] = fake.reloads == 2
     box.asked_review.emit()  # ⚠ 那个信号是 `Signal()`（不带参数），`_next` 是构造时记下的
-    out["**去看数据页**：跳到设置页"] = fake.jumped == ["settings.page"]
+    out["**去看数据页**：跳到数据页"] = fake.jumped == ["stats"]
     # 校准
     cal = N.CalNotices(status=STATUS, onboarding=BOARD)
     cal.resize(640, 320)
@@ -437,8 +437,114 @@ def px_checks():
     return out
 
 
+def dialog_and_timer_checks():
+    """按钮死点击、网卡文案、构造期误发射与定时器泄漏单测。"""
+    from PySide6.QtCore import QEvent  # noqa: PLC0415
+
+    out = {}
+    # 1) PhoneTransferDialog 构造期不误发 asked_generate、下拉框不显示原始 dict repr、关闭按钮可关闭
+    emitted_in_init = []
+    orig_qdialog_init = N.QDialog.__init__
+
+    def _hooked_init(self, *args, **kwargs):
+        orig_qdialog_init(self, *args, **kwargs)
+        if isinstance(self, N.PhoneTransferDialog):
+            self.asked_generate.connect(lambda: emitted_in_init.append("gen"))
+
+    N.QDialog.__init__ = _hooked_init
+    try:
+        dict_adapters = [
+            {"ip": "192.168.1.2", "name": "WLAN"},
+            {"ip": "10.0.0.5", "name": "以太网"},
+            {"ip": "", "name": ""},
+        ]
+        phone = N.PhoneTransferDialog(adapters=dict_adapters)
+    finally:
+        N.QDialog.__init__ = orig_qdialog_init
+
+    out["PhoneTransferDialog 构造期不误发 asked_generate"] = emitted_in_init == []
+    texts = [phone.adapter.itemText(i) for i in range(phone.adapter.count())]
+    out["PhoneTransferDialog 下拉框不含 dict 原文"] = all(
+        "{" not in t and "'" not in t for t in texts
+    )
+    out["PhoneTransferDialog 下拉框显示可读名称与IP"] = (
+        "WLAN" in texts[0] and "192.168.1.2" in texts[0]
+        and bool(texts[2].strip())
+    )
+    out["PhoneTransferDialog userData 保留网卡字典"] = (
+        phone.adapter.itemData(0) == {"ip": "192.168.1.2", "name": "WLAN"}
+    )
+    out["PhoneTransferDialog current_adapter 返回选中网卡名"] = phone.current_adapter() == "WLAN"
+
+    # 切网卡仍能正常触发 asked_generate
+    after_emits = []
+    phone.asked_generate.connect(lambda: after_emits.append(phone.current_adapter()))
+    phone.adapter.setCurrentIndex(1)
+    out["PhoneTransferDialog 手动切网卡触发 asked_generate"] = after_emits == ["以太网"]
+
+    # 点击关闭按钮可真正关闭/拒绝弹窗
+    phone.show()
+    app.processEvents()
+    close_btn = next(b for b in phone.buttons.buttons() if b.text() == N.PHONE_CLOSE)
+    close_btn.click()
+    app.processEvents()
+    out["PhoneTransferDialog 点关闭按钮可关闭弹窗"] = phone.isHidden()
+
+    # 空网卡列表安全降级
+    empty_phone = N.PhoneTransferDialog(adapters=[])
+    out["PhoneTransferDialog 空网卡列表安全降级"] = (
+        empty_phone.adapter_count() == 0 and bool(empty_phone.adapter.placeholderText())
+    )
+
+    # 2) SeasonImport.review 与 CalNotices.center 真实点击按钮不再死点击
+    season = N.SeasonImport(mode={"active": 1, "remaining": 120, "pending": 3, "minutes": 10},
+                            next_page="settings.page", on_settings=True)
+    season.show()
+    app.processEvents()
+    review_hits = []
+    season.asked_review.connect(lambda: review_hits.append("review"))
+    season.review.buttons()[0].click()
+    out["SeasonImport 点去核对按钮触发 asked_review"] = review_hits == ["review"]
+
+    cal = N.CalNotices(status=STATUS, onboarding=BOARD)
+    cal.show()
+    app.processEvents()
+    center_hits = []
+    cal.asked_center.connect(lambda: center_hits.append("center"))
+    cal.center.buttons()[0].click()
+    out["CalNotices 点识别校准中心按钮触发 asked_center"] = center_hits == ["center"]
+
+    # 3) SeasonImport 隐藏与关闭后停止 _tick 定时器
+    out["SeasonImport 显示期间定时器运行"] = season._tick.isActive() is True
+    season.hide()
+    app.processEvents()
+    out["SeasonImport 隐藏后定时器停止"] = season._tick.isActive() is False
+    season.show()
+    app.processEvents()
+    season.close()
+    app.processEvents()
+    out["SeasonImport 关闭后定时器停止"] = season._tick.isActive() is False
+
+    # 4) CalNotices / NoticeLog / ApexConfigDialog 反复刷新后无残留子控件
+    for _ in range(3):
+        cal.set_status(STATUS, BOARD)
+    log = N.NoticeLog(log=LOG, version="0.8.7")
+    for _ in range(3):
+        log.set_log(LOG, "0.8.7")
+    apex = N.ApexConfigDialog(diff=[{"text": "a"}, {"text": "b"}])
+    for _ in range(3):
+        apex.set_diff([{"text": "a"}, {"text": "b"}])
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    out["CalNotices 反复刷新无残留 StepRow"] = len(cal.findChildren(N.StepRow)) == 5
+    out["NoticeLog 反复刷新无残留 VersionBlock"] = len(log.findChildren(N.VersionBlock)) == 2
+    out["ApexConfigDialog 反复刷新无残留 diff 标签"] = apex._diff_box.count() == 2
+    return out
+
+
 groups = (("logic_checks", logic_checks), ("svg_checks", svg_checks), ("icon_checks", icon_checks),
-          ("block_checks", block_checks), ("px_checks", px_checks))
+          ("block_checks", block_checks), ("px_checks", px_checks),
+          ("dialog_and_timer_checks", dialog_and_timer_checks))
 def main():
     good = total = 0
     for name, func in groups:
