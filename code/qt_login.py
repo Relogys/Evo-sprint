@@ -184,8 +184,25 @@ def attach_login(page, dialog=None):
 
 
 # ==================== Qt 那一半 ====================
-from PySide6.QtCore import QTimer, Signal  # noqa: E402
+from PySide6.QtCore import Qt, QTimer, Signal  # noqa: E402
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout  # noqa: E402
+
+
+def _cookie_str(cookie, attr):
+    """从 QNetworkCookie 或桩对象安全提取字符串字段。"""
+    raw = getattr(cookie, attr, "")
+    if callable(raw):
+        raw = raw()
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw).decode("utf-8", "ignore")
+    try:
+        return bytes(raw).decode("utf-8", "ignore")
+    except (TypeError, ValueError):
+        return str(raw)
 
 
 class LoginDialog(QDialog):
@@ -210,6 +227,8 @@ class LoginDialog(QDialog):
         self.found = []  # 收着的 Cookie：[(名字, 值)]
         self._profile = None
         self._view = None
+        self._closed = False
+        self._in_close_event = False
         self.setObjectName("evoLoginDialog")
         self.setWindowTitle(window_title(cfg["name"]))
         self.resize(*SIZE)
@@ -268,7 +287,6 @@ class LoginDialog(QDialog):
         page = QWebEnginePage(self._profile, view)
         view.setPage(page)
         page.setHtml(BLANK)
-        view.urlChanged.connect(lambda _url: self._on_load())
         self._view = view
         col.addWidget(view, 1)
         return self
@@ -289,9 +307,13 @@ class LoginDialog(QDialog):
 
     def _on_cookie(self, cookie):
         """浏览器往任何域下加了个 Cookie（模板 167 那个轮询的信号版）。"""
-        name = str(getattr(cookie, "name", "") or "")
-        value = str(getattr(cookie, "value", "") or "")
-        domain = str(getattr(cookie, "domain", "") or "").lstrip(".").lower()
+        from shiboken6 import isValid
+
+        if self._closed or not isValid(self):
+            return self
+        name = _cookie_str(cookie, "name")
+        value = _cookie_str(cookie, "value")
+        domain = _cookie_str(cookie, "domain").lstrip(".").lower()
         if not name or not value:
             return
         if self.plan["domains"] and not any(one == domain or one.endswith("." + domain)
@@ -304,9 +326,7 @@ class LoginDialog(QDialog):
         return self
 
     def _on_load(self):
-        """页面换了一次地址：浏览器准备好了（模板 158 那个 _browser_ready）。"""
-        if self._view is not None and self.state == STATE_OPEN:
-            self._view.setHtml("")  # 第二次进来别再画那张白底
+        """页面换了一次地址：不再清空页面，避免登录页或重定向被擦除。"""
         return self
 
     def _settle(self):
@@ -352,6 +372,48 @@ class LoginDialog(QDialog):
                 pass
         return self
 
+    def _release_webengine(self):
+        """关闭时停止视图加载并释放 profile 与 view 引用。"""
+        profile = self._profile
+        view = self._view
+        self._profile = None
+        self._view = None
+        if profile is not None:
+            try:
+                store = profile.cookieStore()
+                if store is not None:
+                    try:
+                        store.cookieAdded.disconnect(self._on_cookie)
+                    except (AttributeError, RuntimeError, TypeError):
+                        pass
+                    store.clearAllCookies()
+            except (AttributeError, RuntimeError):
+                pass
+        if view is not None:
+            try:
+                if hasattr(view, "stop"):
+                    view.stop()
+            except (AttributeError, RuntimeError):
+                pass
+            try:
+                page = view.page() if hasattr(view, "page") else None
+                if page is not None and hasattr(page, "deleteLater"):
+                    page.deleteLater()
+            except (AttributeError, RuntimeError):
+                pass
+            try:
+                if hasattr(view, "deleteLater"):
+                    view.deleteLater()
+            except (AttributeError, RuntimeError):
+                pass
+        if profile is not None:
+            try:
+                if hasattr(profile, "deleteLater"):
+                    profile.deleteLater()
+            except (AttributeError, RuntimeError):
+                pass
+        return self
+
     def _on_poll(self):
         """每秒看一次（模板 166 那个 while）。信号版基本用不上，留着兜底。"""
         if not self.found:
@@ -365,10 +427,18 @@ class LoginDialog(QDialog):
         """打开（模板 165 那个 window.load_url）：Evo 的 UA 里有 EvoApp，平台的登录页不认识 → 用配置里那个。"""
         if self._view is not None:
             if self.plan["user_agent"]:
-                try:
-                    self._view.page().setUserAgent(self.plan["user_agent"])
-                except (AttributeError, RuntimeError):
-                    pass
+                profile = self._profile
+                if profile is None and hasattr(self._view, "page"):
+                    try:
+                        page = self._view.page()
+                        profile = page.profile() if page is not None and hasattr(page, "profile") else None
+                    except (AttributeError, RuntimeError):
+                        profile = None
+                if profile is not None and hasattr(profile, "setHttpUserAgent"):
+                    try:
+                        profile.setHttpUserAgent(self.plan["user_agent"])
+                    except (AttributeError, RuntimeError):
+                        pass
             self._view.setUrl(self.plan["page"])
             self._timer.start()
         self.show()
@@ -378,17 +448,28 @@ class LoginDialog(QDialog):
         """玩家自己关了：什么都不存（模板 10）。"""
         self._timer.stop()
         self._settle_timer.stop()
-        self._clear_cookies()
+        self._release_webengine()
         self.state = STATE_IDLE
-        self.asked_close.emit(self.state)
+        if not self._closed:
+            self._closed = True
+            self.asked_close.emit(self.state)
+            if not self._in_close_event:
+                self.close()
         return self
 
     def closeEvent(self, event):
-        self._timer.stop()
-        self._settle_timer.stop()
-        if self.state == STATE_OPEN:
-            self.cancelled()
-        return super().closeEvent(event)
+        self._in_close_event = True
+        try:
+            self._timer.stop()
+            self._settle_timer.stop()
+            if self.state == STATE_OPEN:
+                self.cancelled()
+            else:
+                self._closed = True
+                self._release_webengine()
+            return super().closeEvent(event)
+        finally:
+            self._in_close_event = False
 
     def cookies(self):
         return list(self.found)
@@ -432,9 +513,16 @@ def open_login(parent, platform, token, cfg=None, saver=None):
             already.activateWindow()
             return {"ok": True, "raise": True, "why": ""}
         _OPEN.pop(str(platform), None)
+    key = str(platform)
     box = LoginDialog(got, url, str(token), parent, saver=saver)
-    _OPEN[str(platform)] = box
-    box.destroyed.connect(lambda *_a, key=str(platform): _OPEN.pop(key, None))
+    box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+    _OPEN[key] = box
+
+    def _drop_open(*_a, key=key, target=box):
+        if _OPEN.get(key) is target:
+            _OPEN.pop(key, None)
+
+    box.destroyed.connect(_drop_open)
     box.start()
     return {"ok": True, "raise": False, "why": ""}
 
